@@ -2,7 +2,7 @@
 
 App de treino (PWA instalável) para a sua rotina **Full Body de 5 dias** (Hipertrofia · Intermediário), com o visual do seu iPhone: papel de parede rosa, cartões brancos translúcidos, accent rosa e a sua ilustração em preto e branco.
 
-Feito em HTML, CSS e JavaScript puros — **sem dependências, sem build e sem áudio**.
+Feito em HTML, CSS e JavaScript puros — **sem dependências e sem build**.
 
 ---
 
@@ -11,12 +11,13 @@ Feito em HTML, CSS e JavaScript puros — **sem dependências, sem build e sem �
 - **Treinos A–E** exatamente como no PDF: 29 exercícios, 3 a 4 séries cada, 8–12 reps, 60s de descanso. O app sugere o próximo treino da rotação (A → B → C → D → E) com base no último registro; dá para trocar manualmente pelo botão **Trocar**.
 - **Tempo total da sessão**: começa ao iniciar o tempo ou ao concluir a primeira série/cardio; pausa, continua, reinicia com confirmação e fica salvo no aparelho.
 - **Repetições por série (3 a 12)**: cada série tem seu seletor; a faixa 8–12 do treino fica destacada. Ao concluir uma série sem reps escolhidas, o seletor abre e a série é concluída na escolha.
-- **Descanso por série**: stopwatch de 60s próprio de cada série (conta para cima, com barra de progresso e estado “Pronto”). Só um descanso corre ao mesmo tempo; ao concluir uma série o descanso dela começa sozinho e os anteriores pausam. Dá para iniciar, pausar, continuar e zerar o descanso de cada série.
-- **Cardio depois da musculação**: stopwatch com alvos de **15, 20, 30 ou 40 min**, anel de progresso, conclusão automática ao bater a meta ou botão **Concluir** antes. Depois de iniciado, os presets ficam bloqueados (use o zerar para trocar).
+- **Descanso por série**: stopwatch de 60s próprio de cada série (conta para cima, com barra de progresso e estado “Pronto”), com **beep suave** ao completar o intervalo — gerado via Web Audio API em volume baixo, mixado por cima da música (o app não pausa nem troca a playlist). O cronômetro continua contando se você passar do minuto.
+- **Carga em kg por exercício**: cada exercício aberto tem o campo **Carga de hoje** (aceita vírgula ou ponto, ex.: `42,5`), com dica da última carga registrada. A carga fica salva na sessão e no registro do dia no calendário.
+- **Cardio depois da musculação**: stopwatch com alvos de **15, 20, 30 ou 40 min**, anel de progresso, conclusão automática ao bater a meta (com beep) ou botão **Concluir** antes. Depois de iniciado, os presets ficam bloqueados (use o zerar para trocar).
 - **Concluir treino**: congela os cronômetros, salva o dia no calendário e mostra a comemoração. “Treinar novamente” permite começar outro treino (com confirmação).
-- **Calendário**: semana com marcação do treino feito (letra A–E), detalhe do dia (duração, séries, cardio, status Concluído / Em andamento / Parcial), lista dos treinos da semana e navegação entre semanas (semanas futuras bloqueadas). O **mês fica oculto por padrão** e só é revelado pelo botão **Mês** (ícone de calendário no canto superior direito), com estatísticas do mês, navegação entre meses e seleção de dias.
-- **Ajustes**: instruções de instalação, explicação do comportamento (música, segundo plano, sem alarme sonoro), switch **Tela acesa no treino**, rotina completa e **Apagar todos os dados**.
-- **Sua música nunca para**: o app não usa nenhuma API de áudio, não toca sons, não vibra e não pede notificação. O “descanso pronto” e o “cardio concluído” aparecem só na tela (estado + aviso discreto).
+- **Calendário**: resumo no topo com **treinos feitos até agora, faltas, melhorias semanais de peso e de tempo e quantos treinos faltam no mês**; semana com marcação do treino feito (letra A–E), detalhe do dia (duração, séries, cardio, cargas registradas, status Concluído / Em andamento / Parcial), lista dos treinos da semana e navegação entre semanas (semanas futuras bloqueadas). O **mês fica oculto por padrão** e só é revelado pelo botão **Mês** (ícone de calendário no canto superior direito), com estatísticas do mês, navegação entre meses e seleção de dias.
+- **Ajustes**: instruções de instalação, switch **Beep no fim do descanso** (com botão **Testar som**), explicação do comportamento (música, segundo plano), switch **Tela acesa no treino**, rotina completa e **Apagar todos os dados**.
+- **Sua música não para**: o app nunca pausa nem controla a mídia que estiver tocando. O beep é sintetizado no próprio navegador e mixado à playlist (`navigator.audioSession.type = 'ambient'` quando disponível). No iPhone, o beep respeita o modo silencioso.
 - **Cronômetros em segundo plano**: todos os tempos são calculados por timestamps (`Date.now()`). Se o iOS pausar o app ou a tela apagar, ao voltar os tempos ficam certos na hora.
 - **Tela sempre acesa (opcional)**: usa Wake Lock quando o navegador permite (o iPhone/iPad libera no Safari 16.4+). Pode ser desligado nos Ajustes.
 - **Offline**: depois da primeira abertura com internet, o app funciona sem conexão (service worker com rede primeiro e cache como reserva).
@@ -82,11 +83,13 @@ No iPhone, na mesma rede Wi‑Fi, abra `http://IP-DO-COMPUTADOR:8080`. Dá para 
 
 ## Como usar no dia a dia
 
-- **Treino**: toque no botão rosa de play para começar o tempo da sessão. Em cada exercício, escolha as repetições (3–12) e toque no círculo para concluir a série — o descanso de 60s daquela série começa automaticamente. Ao terminar o exercício, o próximo abre sozinho.
+- **Treino**: toque no botão rosa de play para começar o tempo da sessão. Em cada exercício, escolha as repetições (3–12) e toque no círculo para concluir a série — o descanso de 60s daquela série começa automaticamente e um beep suave avisa quando ele termina. Ao terminar o exercício, o próximo abre sozinho.
+- **Carga (kg)**: abra o exercício e preencha **Carga de hoje** (ex.: `40` ou `42,5`). A carga aparece no cabeçalho do exercício, no detalhe do dia no calendário e alimenta as melhorias semanais de peso do resumo.
 - **Cardio**: escolha 15, 20, 30 ou 40 min e toque em **Iniciar cardio**. O tempo conta para cima e conclui sozinho ao bater a meta (ou toque em **Concluir** antes).
 - **Fim do treino**: toque em **Concluir treino**. O treino vai para o calendário de hoje. Se quiser mudar de treino, use **Treinar novamente** ou **Trocar** (isso reinicia o registro de hoje após confirmação).
-- **Calendário**: a semana mostra as letras dos treinos feitos. Toque em um dia para ver os detalhes. O calendário do mês fica escondido: toque no botão **Mês** para abrir; toque em um dia do mês para pular direto para a semana dele.
-- **Ajustes**: instruções de instalação, switch de tela acesa, rotina completa e apagar dados.
+- **Calendário**: no topo fica o **resumo** (treinos feitos, faltas, faltam no mês, progresso da semana e melhorias de peso/tempo por semana). A semana mostra as letras dos treinos feitos. Toque em um dia para ver os detalhes (incluindo as cargas registradas). O calendário do mês fica escondido: toque no botão **Mês** para abrir; toque em um dia do mês para pular direto para a semana dele.
+- **Critérios do resumo**: meta de **5 treinos por semana** (domingo a sábado); **faltas** = treinos abaixo de 5 em semanas já encerradas desde o seu primeiro treino registrado; **faltam no mês** = meta proporcional de 5 a cada 7 dias no mês (ex.: 22 em um mês de 31 dias) menos os treinos do mês; **peso** = a maior carga da semana superou a melhor marca anterior do exercício; **tempo** = média das sessões concluídas na semana ficou menor que a da semana anterior.
+- **Ajustes**: instruções de instalação, switch do beep (com **Testar som**), switch de tela acesa, rotina completa e apagar dados.
 - **Trocar o supino inclinado**: no Treino A, o Banco Supino Inclinado pode ser substituído pelo Supino Inclinado com Halteres — a troca fica salva na sessão.
 
 ---
@@ -98,7 +101,7 @@ No iPhone, na mesma rede Wi‑Fi, abra `http://IP-DO-COMPUTADOR:8080`. Dá para 
 - **Presets de cardio**: `CARDIO_PRESETS` e `CARDIO_DEFAULT` em `app.js`.
 - **Textos dos ajustes/sobre**: funções `settingsTabHTML`, `aboutSheetHTML` e `routineSheetHTML` em `app.js`.
 
-Ao publicar uma alteração, quem já usa o app recebe a versão nova ao abrir com internet (o service worker busca primeiro na rede, então atualiza o cache sozinho). Se quiser forçar a limpeza de caches antigos, aumente o nome em `const CACHE = 'lockin-shell-v3'` no `sw.js`.
+Ao publicar uma alteração, quem já usa o app recebe a versão nova ao abrir com internet (o service worker busca primeiro na rede, então atualiza o cache sozinho). Se quiser forçar a limpeza de caches antigos, aumente o nome em `const CACHE = 'lockin-shell-v4'` no `sw.js`.
 
 ---
 
@@ -114,7 +117,8 @@ O que foi entregue é um **PWA instalável**: o app fica na Tela de Início com 
 
 - **Dados locais**: o histórico fica no armazenamento do Safari daquele iPhone. Limpar os dados do site no Safari, trocar de aparelho ou usar outro navegador faz o histórico não aparecer lá (não há sincronização em nuvem).
 - **Widget nativo do iOS**: não é possível a partir de PWA (veja acima).
-- **Sem som nem notificação**: por escolha, nada toca. Se a tela estiver bloqueada quando o descanso terminar, você vê o estado “Pronto” ao olhar para o app — o tempo continua correndo por timestamp e estará correto.
+- **Beep e notificações**: o aviso é um beep curto gerado no próprio app (sem notificação do sistema). No iPhone ele toca com o app aberto em primeiro plano; se a tela estiver bloqueada ou o iOS suspender o app, o beep pode não tocar naquele instante — ao voltar, o estado “Pronto” já aparece e o tempo continua correndo por timestamp. O beep respeita o modo silencioso do iPhone e pode ser desligado em Ajustes. No iOS, o áudio só é liberado depois de uma interação com a tela (o primeiro toque no app já destrava).
+- **Seus dados antigos são preservados**: os campos novos (carga, resumo, ajuste de som) são opcionais e preenchidos automaticamente com padrões ao abrir a versão nova; a chave `lockin.workout.v1` e os registros já salvos não são apagados nem migrados de forma destrutiva.
 - **Concluir treino sem nada feito**: o app só registra o dia quando há pelo menos uma série concluída ou cardio feito.
 - **Um treino por dia**: o calendário guarda um registro por dia; “Treinar novamente”/“Trocar” substitui o registro daquele dia após confirmação.
 

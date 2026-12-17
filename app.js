@@ -76,6 +76,8 @@
   const CARDIO_PRESETS = [15, 20, 30, 40];
   const CARDIO_DEFAULT = 20;
   const STORAGE_KEY = 'lockin.workout.v1';
+  const WEEKLY_GOAL = 5;
+  const SUMMARY_MAX_GROUPS = 6;
   const WEEKDAYS = ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'];
   const WEEKDAYS_SHORT = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
   const WEEK_INITIALS = ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'];
@@ -153,6 +155,131 @@
   function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
 
   // -------------------------------------------------------------------------
+  // Carga (kg) por exercício — campos opcionais, tolerantes a estados antigos
+  // -------------------------------------------------------------------------
+  function fmtKgNum(n) {
+    const v = Math.round(Number(n) * 100) / 100;
+    if (!Number.isFinite(v)) return '';
+    return String(v).replace('.', ',');
+  }
+  function fmtKg(n) {
+    return `${fmtKgNum(n)} kg`;
+  }
+  function weightValue(weights, exId) {
+    if (!weights || typeof weights !== 'object') return null;
+    const v = Number(weights[exId]);
+    return Number.isFinite(v) && v >= 0 ? v : null;
+  }
+  function cleanWeights(weights) {
+    const out = {};
+    if (!weights || typeof weights !== 'object') return out;
+    Object.keys(weights).forEach(exId => {
+      const v = weightValue(weights, exId);
+      if (v != null) out[exId] = Math.round(clamp(v, 0, 2000) * 100) / 100;
+    });
+    return out;
+  }
+  function parseWeightInput(raw) {
+    const txt = String(raw == null ? '' : raw).trim().replace(',', '.');
+    if (txt === '') return { empty: true, value: null };
+    if (!/^\d{1,4}(\.\d{0,2})?$/.test(txt)) return { invalid: true };
+    const n = Number(txt);
+    if (!Number.isFinite(n)) return { invalid: true };
+    return { value: Math.round(clamp(n, 0, 2000) * 100) / 100 };
+  }
+  function exerciseNameById(exId) {
+    for (const w of WORKOUTS) {
+      const ex = w.exercises.find(e => e.id === exId);
+      if (ex) return ex.name;
+    }
+    return exId;
+  }
+  function lastWeightFor(exId, beforeDate) {
+    const prev = Object.values(state.history || {})
+      .filter(e => e && e.date && e.date < beforeDate && e.weights && weightValue(e.weights, exId) != null)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    return prev.length ? weightValue(prev[0].weights, exId) : null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Aviso sonoro: beep curto e suave via Web Audio API, mixado por cima da
+  // música (nunca pausa nem troca a mídia de quem está tocando).
+  // -------------------------------------------------------------------------
+  let audioCtx = null;
+  let audioUnlocked = false;
+
+  function ensureAudioSession() {
+    try {
+      if (navigator.audioSession && navigator.audioSession.type !== 'ambient') {
+        // "ambient" mixa com a música e respeita o modo silencioso do iPhone.
+        navigator.audioSession.type = 'ambient';
+      }
+    } catch (err) { /* API opcional */ }
+  }
+  function getAudioContext() {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      try { audioCtx = new Ctx(); } catch (err) { audioCtx = null; return null; }
+    }
+    return audioCtx;
+  }
+  function unlockAudio() {
+    ensureAudioSession();
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      try { ctx.resume().catch(() => {}); } catch (err) { /* ignora */ }
+    }
+    if (!audioUnlocked) {
+      audioUnlocked = true;
+      try {
+        const buf = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(0);
+      } catch (err) { /* ignora */ }
+    }
+  }
+  function beepNote(ctx, out, freq, at, dur, peak) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, at);
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.exponentialRampToValueAtTime(peak, at + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+    osc.connect(gain);
+    gain.connect(out);
+    osc.start(at);
+    osc.stop(at + dur + 0.03);
+    osc.onended = () => { try { gain.disconnect(); } catch (err) { /* ignora */ } };
+  }
+  function playBeep(force = false) {
+    if (!force && state.settings.sound === false) return;
+    ensureAudioSession();
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    const play = () => {
+      try {
+        const t = ctx.currentTime + 0.03;
+        const out = ctx.createGain();
+        out.gain.value = 0.9;
+        out.connect(ctx.destination);
+        // Dois toques suaves e curtos (Sol5 → Dó6), em volume baixo.
+        beepNote(ctx, out, 783.99, t, 0.24, 0.07);
+        beepNote(ctx, out, 1046.5, t + 0.2, 0.32, 0.06);
+      } catch (err) { /* áudio indisponível */ }
+    };
+    if (ctx.state === 'suspended') {
+      try { ctx.resume().then(play).catch(() => {}); } catch (err) { /* ignora */ }
+    } else {
+      play();
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Cronômetros: sempre baseados em timestamps reais (funcionam em segundo plano)
   // -------------------------------------------------------------------------
   const newTimer = () => ({ running: false, startedAt: null, accumulatedMs: 0, alerted: false });
@@ -182,20 +309,33 @@
       version: 1,
       history: {},
       session: null,
-      settings: { keepAwake: true },
+      settings: { keepAwake: true, sound: true },
       createdAt: Date.now()
     };
   }
   function normalizeState(raw) {
     if (!raw || typeof raw !== 'object') return defaultState();
     const base = defaultState();
+    const rawSettings = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
     const state = {
       ...base,
       ...raw,
       history: raw.history && typeof raw.history === 'object' ? raw.history : {},
-      settings: { ...base.settings, ...(raw.settings || {}) }
+      settings: { ...base.settings, ...rawSettings }
     };
+    // Campos novos são opcionais: estados antigos ganham os padrões sem perder nada.
+    state.settings.keepAwake = state.settings.keepAwake !== false;
+    state.settings.sound = state.settings.sound !== false;
     if (state.session && (!WORKOUT_MAP[state.session.workoutId] || !state.session.exercises)) state.session = null;
+    if (state.session) {
+      const s = state.session;
+      if (!s.weights || typeof s.weights !== 'object' || Array.isArray(s.weights)) s.weights = {};
+      if (!s.swaps || typeof s.swaps !== 'object' || Array.isArray(s.swaps)) s.swaps = {};
+      if (!s.cardio || typeof s.cardio !== 'object') {
+        s.cardio = { targetMin: CARDIO_DEFAULT, timer: newTimer(), completed: false, finishedAt: null };
+      }
+      if (!s.cardio.timer) s.cardio.timer = newTimer();
+    }
     return state;
   }
   function loadState() {
@@ -250,6 +390,7 @@
       finished: false,
       finishedAt: null,
       exercises,
+      weights: {},
       swaps: {},
       cardio: { targetMin: CARDIO_DEFAULT, timer: newTimer(), completed: false, finishedAt: null }
     };
@@ -313,6 +454,7 @@
       totalSets: stats.totalSets,
       cardioSec: stats.cardioSec,
       cardioTargetMin: s.cardio.targetMin,
+      weights: cleanWeights(s.weights),
       complete: !!s.finished,
       finishedAt: s.finishedAt || null,
       updatedAt: Date.now()
@@ -338,6 +480,7 @@
           totalSets: stats.totalSets,
           cardioSec: stats.cardioSec,
           cardioTargetMin: s.cardio.targetMin,
+          weights: cleanWeights(s.weights),
           complete: !!s.finished,
           finishedAt: s.finishedAt || null,
           live: !s.finished
@@ -844,6 +987,66 @@
     showToast(state.settings.keepAwake ? 'Tela ligada durante o treino.' : 'A tela pode apagar normalmente.', 'phone');
   }
 
+  function toggleSound() {
+    const on = state.settings.sound === false;
+    state.settings.sound = on;
+    saveState();
+    if (on) {
+      unlockAudio();
+      playBeep();
+    }
+    render();
+    showToast(on ? 'Aviso sonoro ligado.' : 'Aviso sonoro desligado.', on ? 'music' : 'xmark');
+  }
+
+  function testSound() {
+    unlockAudio();
+    playBeep(true);
+    showToast('Beep de teste: suave e por cima da música.', 'music');
+  }
+
+  function exerciseMetaText(ex, load) {
+    return `${ex.sets} séries · ${ex.reps} reps · ${ex.restSec}s de descanso${load != null ? ` · ${fmtKg(load)}` : ''}`;
+  }
+
+  // Atualiza a carga sem redesenhar a tela (preserva foco, teclado e cursor)
+  function setWeightFromInput(target) {
+    const s = state.session;
+    if (!s || s.finished) return;
+    const exId = target.dataset.loadInput;
+    const w = WORKOUT_MAP[s.workoutId] || WORKOUTS[0];
+    const exDef = w.exercises.find(e => e.id === exId);
+    if (!exDef) return;
+    const res = parseWeightInput(target.value);
+    target.classList.toggle('is-invalid', !!res.invalid);
+    if (res.invalid) return;
+    if (!s.weights || typeof s.weights !== 'object') s.weights = {};
+    if (res.empty) delete s.weights[exId];
+    else s.weights[exId] = res.value;
+    syncHistory();
+    const load = weightValue(s.weights, exId);
+    const metaEl = document.querySelector(`[data-ex-meta="${exId}"]`);
+    if (metaEl) metaEl.textContent = exerciseMetaText(exDef, load);
+  }
+
+  function handleInput(e) {
+    const target = e.target;
+    if (target && target.matches && target.matches('[data-load-input]')) setWeightFromInput(target);
+  }
+
+  function handleChange(e) {
+    const target = e.target;
+    if (!target || !target.matches || !target.matches('[data-load-input]')) return;
+    const s = state.session;
+    if (!s) return;
+    const res = parseWeightInput(target.value);
+    if (res.invalid) return;
+    const exId = target.dataset.loadInput;
+    const load = weightValue(s.weights, exId);
+    target.value = load != null ? fmtKgNum(load) : '';
+    target.classList.remove('is-invalid');
+  }
+
   // -------------------------------------------------------------------------
   // Ações: calendário
   // -------------------------------------------------------------------------
@@ -1091,6 +1294,19 @@
     const expanded = ui.expanded.has(ex.id);
     const locked = s.finished;
     const dis = locked ? 'disabled' : '';
+    const load = weightValue(s.weights, ex.id);
+    const lastLoad = lastWeightFor(ex.id, s.date || dateKey());
+    const loadHint = lastLoad != null ? `Última vez: ${fmtKg(lastLoad)}` : 'Sem registro anterior';
+    const loadHTML = `<div class="load-row ${locked ? 'is-locked' : ''}">
+        <div class="load-copy">
+          <span class="load-label">${ic('dumbbell')} Carga de hoje</span>
+          <span class="load-hint">${esc(loadHint)}</span>
+        </div>
+        <label class="load-field">
+          <input type="text" class="load-input" inputmode="decimal" autocomplete="off" enterkeyhint="done" data-load-input="${ex.id}" value="${load != null ? fmtKgNum(load) : ''}" placeholder="0" aria-label="Carga em quilogramas no exercício ${esc(disp.name)}" ${dis}>
+          <span class="load-unit" aria-hidden="true">kg</span>
+        </label>
+      </div>`;
     const swapHTML = ex.alt ? `<div class="swap-row">
         <span class="swap-label">Ou substitua por</span>
         <div class="swap-options" role="group" aria-label="Variação do exercício">
@@ -1103,7 +1319,7 @@
         <img class="ex-thumb" src="${disp.image}" alt="" width="56" height="72" loading="lazy">
         <span class="ex-head-copy">
           <span class="ex-name">${esc(disp.name)}</span>
-          <span class="ex-meta">${ex.sets} séries · ${ex.reps} reps · ${ex.restSec}s de descanso</span>
+          <span class="ex-meta" data-ex-meta="${ex.id}">${esc(exerciseMetaText(ex, load))}</span>
           <span class="ex-progress-dots" aria-hidden="true">${st.sets.map(x => `<span class="dot ${x.done ? 'on' : ''}"></span>`).join('')}</span>
         </span>
         <span class="ex-side">
@@ -1112,6 +1328,7 @@
         </span>
       </button>
       ${expanded ? `<div class="ex-body ${locked ? 'is-locked' : ''}" id="ex-body-${ex.id}">
+        ${loadHTML}
         ${swapHTML}
         <div class="sets-list">${st.sets.map((set, i) => setHTML(ex, st, set, i)).join('')}</div>
         ${allDone ? `<p class="ex-complete-note">${ic('check')} Exercício completo — pode ir para o próximo.</p>` : ''}
@@ -1267,6 +1484,7 @@
       const isToday = key === todayK;
       const live = entry.live || (isToday && state.session && state.session.date === key && !state.session.finished);
       const status = entry.complete ? 'Concluído' : live ? 'Em andamento' : 'Parcial';
+      const loads = entryWeightsList(entry);
       return `<section class="card day-detail has-session" aria-label="Treino de ${esc(label)}">
         <div class="detail-head">
           <div class="detail-letter" aria-hidden="true">${entry.workoutId}</div>
@@ -1281,6 +1499,10 @@
           <div><span class="stat-label">Séries</span><strong>${entry.doneSets}<small>/${entry.totalSets}</small></strong></div>
           <div><span class="stat-label">Cardio</span><strong>${entry.cardioSec > 0 ? fmtCardioStat(entry.cardioSec) : '—'}</strong></div>
         </div>
+        ${loads.length ? `<div class="detail-loads">
+          <span class="stat-label">Cargas registradas</span>
+          <div class="load-chips">${loads.map(l => `<span class="load-chip"><span>${esc(l.name)}</span><strong>${fmtKg(l.value)}</strong></span>`).join('')}</div>
+        </div>` : ''}
         <p class="detail-foot">${ic('dumbbell')} ${plural(w.exercises.length, 'exercício', 'exercícios')} no treino ${entry.workoutId}${entry.cardioSec > 0 ? ` · cardio ${fmtCardioStat(entry.cardioSec)}` : ''}</p>
       </section>`;
     }
@@ -1323,6 +1545,248 @@
     </section>`;
   }
 
+  // -------------------------------------------------------------------------
+  // Resumo da aba Calendário (atualiza a cada treino/carga registrada)
+  // -------------------------------------------------------------------------
+  function weekShortRange(startDate) {
+    const endDate = addDays(startDate, 6);
+    const m1 = MONTHS[startDate.getMonth()].slice(0, 3);
+    const m2 = MONTHS[endDate.getMonth()].slice(0, 3);
+    if (startDate.getMonth() === endDate.getMonth()) {
+      return `${startDate.getDate()}–${endDate.getDate()} ${m2}`;
+    }
+    return `${startDate.getDate()} ${m1}–${endDate.getDate()} ${m2}`;
+  }
+
+  function entryWeightsList(entry) {
+    const w = WORKOUT_MAP[entry.workoutId] || WORKOUTS[0];
+    const weights = entry.weights && typeof entry.weights === 'object' ? entry.weights : {};
+    const list = [];
+    w.exercises.forEach(ex => {
+      const val = weightValue(weights, ex.id);
+      if (val != null) list.push({ exId: ex.id, name: ex.name, value: val });
+    });
+    Object.keys(weights).forEach(exId => {
+      if (list.some(x => x.exId === exId)) return;
+      const val = weightValue(weights, exId);
+      if (val != null) list.push({ exId, name: exerciseNameById(exId), value: val });
+    });
+    return list;
+  }
+
+  function historyEntriesUpTo(todayK) {
+    const byDate = new Map();
+    Object.keys(state.history || {}).forEach(k => {
+      if (k > todayK) return;
+      const e = getDayEntry(k);
+      if (e && entryHasProgress(e)) byDate.set(k, e);
+    });
+    const todayEntry = getDayEntry(todayK);
+    if (todayEntry && entryHasProgress(todayEntry)) byDate.set(todayK, todayEntry);
+    else byDate.delete(todayK);
+    return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  function computeTrainingSummary(todayK = dateKey()) {
+    const today = parseDateKey(todayK);
+    const entries = historyEntriesUpTo(todayK);
+    const currentWeekStart = startOfWeek(today);
+    const currentWeekStartK = dateKey(currentWeekStart);
+    const firstWeekStart = entries.length ? startOfWeek(parseDateKey(entries[0].date)) : currentWeekStart;
+
+    // Agrupa os treinos por semana (domingo a sábado)
+    const weekMap = new Map();
+    for (let ws = new Date(firstWeekStart); ws.getTime() <= currentWeekStart.getTime(); ws = addDays(ws, 7)) {
+      weekMap.set(dateKey(ws), {
+        startK: dateKey(ws),
+        start: new Date(ws),
+        entries: [],
+        weightMax: {},
+        totalDurationSec: 0,
+        durationCount: 0
+      });
+    }
+    entries.forEach(e => {
+      const wsK = dateKey(startOfWeek(parseDateKey(e.date)));
+      const wk = weekMap.get(wsK);
+      if (!wk) return;
+      wk.entries.push(e);
+      const dur = Number(e.durationSec);
+      // Tempo médio considera só treinos concluídos (parciais distorceriam a comparação)
+      if (e.complete && Number.isFinite(dur) && dur > 0) {
+        wk.totalDurationSec += dur;
+        wk.durationCount += 1;
+      }
+      const wts = e.weights && typeof e.weights === 'object' ? e.weights : {};
+      Object.keys(wts).forEach(exId => {
+        const val = Number(wts[exId]);
+        if (Number.isFinite(val) && val >= 0) {
+          if (!(exId in wk.weightMax) || val > wk.weightMax[exId]) wk.weightMax[exId] = Math.round(val * 100) / 100;
+        }
+      });
+    });
+
+    const weeks = Array.from(weekMap.values()).sort((a, b) => a.startK.localeCompare(b.startK));
+    let faltas = 0;
+    let closedWeeks = 0;
+    const currentWeekEntryCount = entries.filter(e => dateKey(startOfWeek(parseDateKey(e.date))) === currentWeekStartK).length;
+    weeks.forEach(wk => {
+      if (wk.startK >= currentWeekStartK) return;
+      closedWeeks += 1;
+      faltas += Math.max(0, WEEKLY_GOAL - wk.entries.length);
+    });
+
+    // Melhorias: peso contra a melhor marca anterior do exercício;
+    // tempo contra a média da semana imediatamente anterior (com treino).
+    const bestBefore = {};
+    let prevAvgSec = null;
+    const groups = [];
+    weeks.forEach(wk => {
+      const isCurrent = wk.startK === currentWeekStartK;
+      const weightItems = [];
+      Object.keys(wk.weightMax).sort().forEach(exId => {
+        const val = wk.weightMax[exId];
+        const prev = bestBefore[exId];
+        if (prev != null && val > prev) {
+          weightItems.push({
+            exId,
+            name: exerciseNameById(exId),
+            from: prev,
+            to: val,
+            diff: Math.round((val - prev) * 100) / 100
+          });
+        }
+        if (prev == null || val > prev) bestBefore[exId] = val;
+      });
+      let timeItem = null;
+      if (wk.durationCount > 0) {
+        const avgSec = wk.totalDurationSec / wk.durationCount;
+        if (prevAvgSec != null && avgSec < prevAvgSec) {
+          timeItem = { fromSec: prevAvgSec, toSec: avgSec, diffSec: prevAvgSec - avgSec, sessions: wk.durationCount };
+        }
+        prevAvgSec = avgSec;
+      } else {
+        prevAvgSec = null;
+      }
+      if (weightItems.length || timeItem) {
+        groups.push({
+          startK: wk.startK,
+          start: wk.start,
+          isCurrent,
+          weekCount: wk.entries.length,
+          weightItems,
+          timeItem
+        });
+      }
+    });
+
+    const daysInMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
+    const monthGoal = Math.round((WEEKLY_GOAL * daysInMonth) / 7);
+    const monthPrefix = `${today.getFullYear()}-${pad2(today.getMonth() + 1)}`;
+    const monthDone = entries.filter(e => e.date.startsWith(monthPrefix)).length;
+
+    return {
+      total: entries.length,
+      complete: entries.filter(e => e.complete).length,
+      faltas,
+      closedWeeks,
+      currentWeekCount: currentWeekEntryCount,
+      monthGoal,
+      monthDone,
+      monthRemaining: Math.max(0, monthGoal - monthDone),
+      monthName: MONTHS[today.getMonth()],
+      daysInMonth,
+      groups: groups.slice().reverse(),
+      firstDate: entries.length ? entries[0].date : null
+    };
+  }
+
+  function summaryHTML() {
+    const sum = computeTrainingSummary();
+    const weekPips = Array.from({ length: WEEKLY_GOAL }, (_, i) => `<span class="sum-pip ${i < sum.currentWeekCount ? 'on' : ''}"></span>`).join('');
+    let weekNote;
+    if (sum.currentWeekCount >= WEEKLY_GOAL) {
+      weekNote = sum.currentWeekCount === WEEKLY_GOAL
+        ? 'Meta da semana batida!'
+        : `Meta da semana batida — ${sum.currentWeekCount} treinos!`;
+    } else {
+      const left = WEEKLY_GOAL - sum.currentWeekCount;
+      weekNote = `Faltam ${plural(left, 'treino', 'treinos')} para fechar a semana com ${WEEKLY_GOAL}.`;
+    }
+    const shownGroups = sum.groups.slice(0, SUMMARY_MAX_GROUPS);
+    const hiddenGroups = Math.max(0, sum.groups.length - shownGroups.length);
+    const groupsHTML = shownGroups.map(g => {
+      const items = [];
+      g.weightItems.forEach(it => {
+        items.push(`<li class="imp-item">
+          <span class="imp-tag weight">Peso</span>
+          <span class="imp-copy"><strong>${esc(it.name)}</strong><span>${fmtKg(it.from)} → ${fmtKg(it.to)} <em>+${fmtKgNum(it.diff)} kg</em></span></span>
+        </li>`);
+      });
+      if (g.timeItem) {
+        const t = g.timeItem;
+        items.push(`<li class="imp-item">
+          <span class="imp-tag time">Tempo</span>
+          <span class="imp-copy"><strong>Média das sessões</strong><span>${fmtLongClock(t.fromSec * 1000)} → ${fmtLongClock(t.toSec * 1000)} <em>−${fmtLongClock(t.diffSec * 1000)} mais rápido</em></span></span>
+        </li>`);
+      }
+      const label = g.isCurrent ? 'Esta semana' : `Semana de ${weekShortRange(g.start)}`;
+      return `<div class="imp-group ${g.isCurrent ? 'is-current' : ''}">
+        <p class="imp-week"><strong>${esc(label)}</strong><span>${plural(g.weekCount, 'treino', 'treinos')}</span></p>
+        <ul class="imp-list">${items.join('')}</ul>
+      </div>`;
+    }).join('');
+    const emptyImprove = sum.groups.length === 0
+      ? `<p class="imp-empty">${ic('sparkles')} ${sum.total === 0
+          ? 'Seu resumo começa no primeiro treino. Registre a carga (kg) nos exercícios para acompanhar melhorias de peso e de tempo.'
+          : 'Ainda sem melhorias para comparar. Aumente a carga de um exercício ou termine uma semana com média de tempo menor que a anterior.'}</p>`
+      : '';
+    const moreNote = hiddenGroups > 0
+      ? `<p class="imp-more">+ ${plural(hiddenGroups, 'semana anterior com melhorias', 'semanas anteriores com melhorias')}</p>`
+      : '';
+    return `<section class="card summary-card" id="summaryCard" aria-label="Resumo dos seus treinos">
+      <div class="summary-head">
+        <span class="summary-icon" aria-hidden="true">${ic('bolt')}</span>
+        <div>
+          <p class="kicker">Resumo até agora</p>
+          <h2 class="summary-title">Sua constância</h2>
+        </div>
+      </div>
+      <div class="summary-stats">
+        <div class="summary-stat">
+          <span>Treinos feitos</span>
+          <strong>${sum.total}</strong>
+          <small>${sum.complete} concluídos</small>
+        </div>
+        <div class="summary-stat">
+          <span>Faltas</span>
+          <strong>${sum.faltas}</strong>
+          <small>${sum.closedWeeks ? `em ${plural(sum.closedWeeks, 'semana fechada', 'semanas fechadas')}` : 'desde o 1º treino'}</small>
+        </div>
+        <div class="summary-stat">
+          <span>Faltam no mês</span>
+          <strong>${sum.monthRemaining}</strong>
+          <small>${sum.monthDone} de ${sum.monthGoal} em ${sum.monthName}</small>
+        </div>
+      </div>
+      <div class="summary-week">
+        <div class="summary-week-head">
+          <span>Esta semana</span>
+          <strong>${sum.currentWeekCount}/${WEEKLY_GOAL} treinos</strong>
+        </div>
+        <div class="sum-pips" role="img" aria-label="${sum.currentWeekCount} de ${WEEKLY_GOAL} treinos nesta semana">${weekPips}</div>
+        <p class="summary-week-note">${esc(weekNote)}</p>
+      </div>
+      <div class="summary-improve">
+        <p class="summary-label">Melhorias por semana</p>
+        ${groupsHTML}
+        ${emptyImprove}
+        ${moreNote}
+      </div>
+      <p class="summary-note">Metas: ${WEEKLY_GOAL} treinos por semana (domingo a sábado) e ${WEEKLY_GOAL} a cada 7 dias no mês (${sum.daysInMonth} dias ≈ ${sum.monthGoal}). Faltas = treinos abaixo de ${WEEKLY_GOAL} em semanas já encerradas. Peso = carga máxima da semana acima da melhor marca anterior do exercício; tempo = média das sessões concluídas menor que a da semana anterior.</p>
+    </section>`;
+  }
+
   function calendarTabHTML() {
     const todayK = dateKey();
     let selectedK = ui.selectedDate || todayK;
@@ -1343,6 +1807,7 @@
           ${ic('calendar-month')}<span>Mês</span>
         </button>
       </div>
+      ${summaryHTML()}
       <section class="card week-card" aria-label="Sua semana">
         <div class="week-top">
           <div>
@@ -1373,6 +1838,7 @@
   function settingsTabHTML() {
     const installed = isStandalone();
     const keep = !!state.settings.keepAwake;
+    const sound = state.settings.sound !== false;
     const installBody = installed
       ? `<div class="installed-badge">${ic('check')} Instalado no seu iPhone</div>
          <p class="fine-note">Você já está usando o app em tela cheia, direto da Tela de Início. Tudo funciona offline depois da primeira abertura.</p>`
@@ -1400,17 +1866,22 @@
             <div><h2>Feito para não atrapalhar</h2><p>Sua música e seus cronômetros no mesmo ritmo.</p></div>
           </div>
           <div class="settings-rows">
+            <div class="settings-row" data-sound-row>
+              <span class="row-ic" aria-hidden="true">${ic('music')}</span>
+              <div class="settings-row-copy">
+                <strong>Beep suave no fim do descanso</strong>
+                <p>Um toque curto e baixinho avisa quando os 60s acabam, mixado por cima da sua música — o app não pausa nem troca a playlist. O cronômetro continua contando se você passar do minuto.</p>
+                <button type="button" class="inline-test-btn" data-action="test-sound" data-focus-key="test-sound">${ic('play')} Testar som</button>
+              </div>
+              <button type="button" class="switch ${sound ? 'on' : ''}" role="switch" aria-checked="${sound}" aria-label="Aviso sonoro no fim do descanso" data-action="toggle-sound" data-focus-key="toggle-sound"><span></span></button>
+            </div>
             <div class="settings-row">
               <span class="row-ic" aria-hidden="true">${ic('music')}</span>
-              <div class="settings-row-copy"><strong>Sua música não para</strong><p>O app não toca nenhum som e não usa o áudio do iPhone. Sua playlist continua do jeito que estava.</p></div>
+              <div class="settings-row-copy"><strong>Sua música não para</strong><p>O app nunca chama pausa na sua mídia: o beep é gerado no próprio navegador e se mistura à playlist que estiver tocando. No iPhone, ele respeita o modo silencioso.</p></div>
             </div>
             <div class="settings-row">
               <span class="row-ic" aria-hidden="true">${ic('moon')}</span>
-              <div class="settings-row-copy"><strong>Funciona em segundo plano</strong><p>Os tempos usam o relógio real do iPhone. Se o iOS pausar o app, os cronômetros continuam certos quando você voltar.</p></div>
-            </div>
-            <div class="settings-row">
-              <span class="row-ic" aria-hidden="true">${ic('timer')}</span>
-              <div class="settings-row-copy"><strong>Sem alarme sonoro</strong><p>O descanso completo é marcado na tela e em um aviso discreto. Nenhum apito é emitido, então nada interrompe sua música.</p></div>
+              <div class="settings-row-copy"><strong>Funciona em segundo plano</strong><p>Os tempos usam o relógio real do iPhone. Se o iOS pausar o app, os cronômetros continuam certos quando você voltar e o beep toca na hora em que o descanso terminar com o app aberto.</p></div>
             </div>
             <div class="settings-row">
               <span class="row-ic" aria-hidden="true">${ic('phone')}</span>
@@ -1609,8 +2080,8 @@
       <div class="about-points">
         <p>${ic('check')} 5 treinos full body, com 29 exercícios na rotina e variação de supino</p>
         <p>${ic('check')} Tempo total da sessão, stopwatch de descanso em cada série e cardio de 15, 20, 30 ou 40 min</p>
-        <p>${ic('check')} Repetições de 3 a 12 por série e calendário semanal com o mês escondido no ícone</p>
-        <p>${ic('check')} Sem som e com tempos reais em segundo plano: sua música não para</p>
+        <p>${ic('check')} Repetições de 3 a 12 por série, carga em kg por exercício e resumo semanal na aba Calendário</p>
+        <p>${ic('check')} Beep suave ao fim de cada descanso, por cima da sua música: a playlist não para</p>
       </div>
       <div class="about-install">
         <strong>${ic('share')} Colocar na Tela de Início</strong>
@@ -1839,8 +2310,13 @@
       saveState();
       render();
       updateWakeLock();
-      if (cardioJustDone) showToast(`Cardio concluído · ${c.targetMin} min`, 'check');
-      else if (restJustReady) showToast('Descanso pronto — próxima série!', 'timer');
+      if (cardioJustDone) {
+        playBeep();
+        showToast(`Cardio concluído · ${c.targetMin} min`, 'check');
+      } else if (restJustReady) {
+        playBeep();
+        showToast('Descanso pronto — próxima série!', 'timer');
+      }
     }
   }
 
@@ -1862,7 +2338,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Tela sempre acesa (opcional) — nunca mexe em áudio
+  // Tela sempre acesa (opcional) — não pausa nem interfere na mídia
   // -------------------------------------------------------------------------
   async function updateWakeLock() {
     const s = state.session;
@@ -1954,6 +2430,8 @@
       case 'month-next': stepMonth(1); break;
       case 'month-select-day': monthSelectDay(el.dataset.date); break;
       case 'toggle-keepawake': toggleKeepAwake(); break;
+      case 'toggle-sound': toggleSound(); break;
+      case 'test-sound': testSound(); break;
       case 'open-routine': openSheet({ type: 'routine' }); break;
       case 'confirm-delete-all':
         openSheet({
@@ -2039,6 +2517,12 @@
 
     document.addEventListener('click', handleActionClick);
     document.addEventListener('keydown', handleKeydown);
+    document.addEventListener('input', handleInput);
+    document.addEventListener('change', handleChange);
+    // O iOS só libera áudio depois de um gesto: destrava o contexto no primeiro toque/tecla.
+    ['pointerdown', 'touchstart', 'keydown'].forEach(evt => {
+      document.addEventListener(evt, unlockAudio, { capture: true, passive: true });
+    });
 
     let scrollTicking = false;
     window.addEventListener('scroll', () => {
