@@ -280,6 +280,71 @@
   }
 
   // -------------------------------------------------------------------------
+  // Alarme do descanso/cardio: repete o beep e pulsa a tela até o usuário
+  // tocar em qualquer lugar. Não pausa nem interfere na música.
+  // -------------------------------------------------------------------------
+  const ALARM_REPEAT_MS = 1500;
+  let alarm = null;
+  let alarmTimeout = null;
+
+  function paintAlarmUI() {
+    const onAny = !!alarm;
+    document.body.classList.toggle('alarm-on', onAny);
+    const banner = $('#alarmBanner');
+    if (banner) {
+      const on = onAny;
+      banner.classList.toggle('is-on', on);
+      banner.setAttribute('aria-hidden', on ? 'false' : 'true');
+      banner.tabIndex = on ? 0 : -1;
+      const txt = banner.querySelector('[data-alarm-text]');
+      if (txt) {
+        txt.textContent = !on ? '' : alarm.kind === 'cardio'
+          ? 'Cardio concluído — toque para parar o alarme'
+          : 'Descanso pronto — toque para parar o alarme';
+      }
+    }
+    $$('.rest-strip').forEach(el => {
+      const on = !!(alarm && alarm.kind === 'rest' && el.dataset.ex === alarm.exId && Number(el.dataset.set) === alarm.setId);
+      el.classList.toggle('is-alarming', on);
+      const card = el.closest('.set-card');
+      if (card) card.classList.toggle('is-alarming', on);
+      if (el.dataset.restState === 'ready') {
+        const lbl = el.querySelector('[data-rest-state-label]');
+        if (lbl) lbl.textContent = on ? 'Toque para parar' : 'Pronto';
+      }
+    });
+    const cc = $('.cardio-card');
+    if (cc) cc.classList.toggle('is-alarming', !!(alarm && alarm.kind === 'cardio'));
+  }
+
+  function startAlarm(info) {
+    if (!info || state.settings.sound === false) return;
+    stopAlarm();
+    alarm = {
+      kind: info.kind === 'cardio' ? 'cardio' : 'rest',
+      exId: info.exId || null,
+      setId: Number.isFinite(info.setId) ? info.setId : null,
+      startedAt: Date.now()
+    };
+    ensureAudioSession();
+    const ring = () => {
+      if (!alarm) return;
+      playBeep(true);
+      alarmTimeout = setTimeout(ring, ALARM_REPEAT_MS);
+    };
+    ring();
+    paintAlarmUI();
+  }
+
+  function stopAlarm() {
+    if (!alarm) return false;
+    if (alarmTimeout) { clearTimeout(alarmTimeout); alarmTimeout = null; }
+    alarm = null;
+    paintAlarmUI();
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
   // Cronômetros: sempre baseados em timestamps reais (funcionam em segundo plano)
   // -------------------------------------------------------------------------
   const newTimer = () => ({ running: false, startedAt: null, accumulatedMs: 0, alerted: false });
@@ -363,6 +428,7 @@
     selectedDate: null,
     weekOffset: 0,
     monthCursor: null,
+    entryDraft: null,
     installTipDismissed: false,
     lastDayKey: dateKey()
   };
@@ -539,6 +605,7 @@
 
   function startFreshSession(workoutId, { keepTab = false } = {}) {
     const now = Date.now();
+    stopAlarm();
     const today = dateKey(new Date(now));
     const s = state.session;
     if (s && s.date === today) {
@@ -585,6 +652,7 @@
   function closeSheet({ restoreFocus = true } = {}) {
     const prev = ui.lastFocused;
     const key = ui.lastFocusedKey;
+    if (ui.sheet && ui.sheet.type === 'entry') ui.entryDraft = null;
     ui.sheet = null;
     ui.lastFocused = null;
     ui.lastFocusedKey = null;
@@ -756,6 +824,7 @@
     const set = st && st.sets[setIndex];
     if (!exDef || !set) return;
     const now = Date.now();
+    stopAlarm();
     ensureSessionRunning(now);
     set.done = true;
     set.doneAt = now;
@@ -784,6 +853,7 @@
     const set = s.exercises[exId] && s.exercises[exId].sets[setIndex];
     if (!set) return;
     const now = Date.now();
+    stopAlarm();
     if (set.rest.running) {
       pauseTimer(set.rest, now);
     } else {
@@ -803,6 +873,7 @@
     if (!s || s.finished) return;
     const set = s.exercises[exId] && s.exercises[exId].sets[setIndex];
     if (!set) return;
+    stopAlarm();
     resetTimer(set.rest);
     saveState();
     render();
@@ -895,6 +966,7 @@
   function resetCardio() {
     const s = state.session;
     if (!s) return;
+    stopAlarm();
     resetTimer(s.cardio.timer);
     s.cardio.completed = false;
     s.cardio.finishedAt = null;
@@ -912,6 +984,7 @@
       return;
     }
     const now = Date.now();
+    stopAlarm();
     pauseTimer(s.timer, now);
     pauseAllRestTimers(now);
     pauseTimer(s.cardio.timer, now);
@@ -957,12 +1030,24 @@
         hardResetAll();
         break;
       }
+      case 'delete-entry': {
+        if (action.date && state.history[action.date] && state.history[action.date].manual) {
+          delete state.history[action.date];
+          saveState();
+        }
+        ui.entryDraft = null;
+        closeSheet({ restoreFocus: false });
+        render();
+        showToast('Registro manual removido.', 'trash');
+        break;
+      }
       default:
         closeSheet();
     }
   }
 
   function hardResetAll() {
+    stopAlarm();
     try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignora */ }
     state = defaultState();
     closeSheet({ restoreFocus: false });
@@ -990,13 +1075,14 @@
   function toggleSound() {
     const on = state.settings.sound === false;
     state.settings.sound = on;
+    if (!on) stopAlarm();
     saveState();
     if (on) {
       unlockAudio();
       playBeep();
     }
     render();
-    showToast(on ? 'Aviso sonoro ligado.' : 'Aviso sonoro desligado.', on ? 'music' : 'xmark');
+    showToast(on ? 'Alarme sonoro ligado.' : 'Alarme sonoro desligado.', on ? 'music' : 'xmark');
   }
 
   function testSound() {
@@ -1031,7 +1117,12 @@
 
   function handleInput(e) {
     const target = e.target;
-    if (target && target.matches && target.matches('[data-load-input]')) setWeightFromInput(target);
+    if (!target || !target.matches) return;
+    if (target.matches('[data-load-input]')) {
+      setWeightFromInput(target);
+    } else if (target.matches('[data-entry-duration], [data-entry-cardio], [data-entry-weight]')) {
+      syncEntryDraftFromDOM();
+    }
   }
 
   function handleChange(e) {
@@ -1115,6 +1206,199 @@
     render();
     const el = $('.day-detail');
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  // -------------------------------------------------------------------------
+  // Registro retroativo (manual) no calendário — só para dias anteriores a hoje
+  // -------------------------------------------------------------------------
+  const MANUAL_MIN_MAX = 600;
+
+  function parseMinutesInput(raw, max = MANUAL_MIN_MAX) {
+    const txt = String(raw == null ? '' : raw).trim().replace(',', '.');
+    if (txt === '') return 0;
+    if (!/^\d{1,3}(\.\d{0,2})?$/.test(txt)) return null;
+    const n = Number(txt);
+    if (!Number.isFinite(n)) return null;
+    return Math.round(clamp(n, 0, max) * 100) / 100;
+  }
+
+  function entryDayLabel(key) {
+    const d = parseDateKey(key);
+    return `${WEEKDAYS[d.getDay()]}, ${d.getDate()} de ${MONTHS[d.getMonth()]} de ${d.getFullYear()}`;
+  }
+
+  function suggestedWorkoutForDate(key) {
+    const prev = Object.values(state.history || {})
+      .filter(e => e && e.date && e.date < key && entryHasProgress(e) && WORKOUT_MAP[e.workoutId])
+      .sort((a, b) => a.date.localeCompare(b.date));
+    const last = prev[prev.length - 1];
+    if (!last) return WORKOUTS[0];
+    const idx = WORKOUT_ORDER.indexOf(last.workoutId);
+    return WORKOUTS[(idx + 1) % WORKOUT_ORDER.length];
+  }
+
+  function openEntryEditor(key) {
+    const todayK = dateKey();
+    if (!key || key >= todayK) {
+      showToast('Só dá para editar dias anteriores a hoje.', 'info');
+      return;
+    }
+    const raw = state.history[key];
+    const existing = raw && entryHasProgress(raw) ? raw : null;
+    const base = existing ? (WORKOUT_MAP[existing.workoutId] || WORKOUTS[0]) : suggestedWorkoutForDate(key);
+    ui.entryDraft = {
+      date: key,
+      workoutId: base.id,
+      durationMin: existing ? Math.round(((existing.durationSec || 0) / 60) * 100) / 100 : 45,
+      cardioMin: existing ? Math.round(((existing.cardioSec || 0) / 60) * 100) / 100 : 0,
+      weights: existing && existing.weights ? { ...cleanWeights(existing.weights) } : {},
+      existed: !!existing,
+      existedManual: !!(existing && existing.manual)
+    };
+    openSheet({ type: 'entry', date: key });
+  }
+
+  function chooseEntryWorkout(workoutId) {
+    const d = ui.entryDraft;
+    if (!d || !WORKOUT_MAP[workoutId]) return;
+    syncEntryDraftFromDOM();
+    d.workoutId = workoutId;
+    renderSheet({ preserveFocusKey: `entry-workout-${workoutId}` });
+  }
+
+  function syncEntryDraftFromDOM() {
+    const d = ui.entryDraft;
+    if (!d || !ui.sheet || ui.sheet.type !== 'entry') return;
+    const sheetEl = $('.sheet');
+    if (!sheetEl) return;
+    const dur = sheetEl.querySelector('[data-entry-duration]');
+    if (dur) {
+      const v = parseMinutesInput(dur.value);
+      dur.classList.toggle('is-invalid', v == null);
+      if (v != null) d.durationMin = v;
+    }
+    const car = sheetEl.querySelector('[data-entry-cardio]');
+    if (car) {
+      const v = parseMinutesInput(car.value);
+      car.classList.toggle('is-invalid', v == null);
+      if (v != null) d.cardioMin = v;
+    }
+    sheetEl.querySelectorAll('[data-entry-weight]').forEach(input => {
+      const exId = input.dataset.entryWeight;
+      const res = parseWeightInput(input.value);
+      input.classList.toggle('is-invalid', !!res.invalid);
+      if (res.invalid) return;
+      if (res.empty) delete d.weights[exId];
+      else d.weights[exId] = res.value;
+    });
+  }
+
+  function saveEntryFromDraft() {
+    const d = ui.entryDraft;
+    if (!d) return;
+    syncEntryDraftFromDOM();
+    const sheetEl = $('.sheet');
+    if (sheetEl && sheetEl.querySelector('.is-invalid')) {
+      showToast('Confira os valores destacados (minutos e kg).', 'info');
+      return;
+    }
+    const w = WORKOUT_MAP[d.workoutId] || WORKOUTS[0];
+    const totalSets = w.exercises.reduce((a, ex) => a + ex.sets, 0);
+    const weights = {};
+    w.exercises.forEach(ex => {
+      const val = weightValue(d.weights, ex.id);
+      if (val != null) weights[ex.id] = val;
+    });
+    const durationSec = Math.round(clamp(d.durationMin || 0, 0, MANUAL_MIN_MAX) * 60);
+    const cardioSec = Math.round(clamp(d.cardioMin || 0, 0, MANUAL_MIN_MAX) * 60);
+    if (!(durationSec > 0) && !(cardioSec > 0) && !Object.keys(weights).length) {
+      showToast('Informe ao menos duração, cardio ou alguma carga.', 'info');
+      return;
+    }
+    stopAlarm();
+    state.history[d.date] = {
+      date: d.date,
+      workoutId: w.id,
+      durationSec,
+      doneSets: totalSets,
+      totalSets,
+      cardioSec,
+      cardioTargetMin: cardioSec > 0 ? clamp(Math.round(cardioSec / 60), 1, MANUAL_MIN_MAX) : CARDIO_DEFAULT,
+      weights,
+      complete: true,
+      finishedAt: new Date(`${d.date}T12:00:00`).getTime(),
+      updatedAt: Date.now(),
+      manual: true
+    };
+    saveState();
+    const dateLabel = d.date.split('-').reverse().join('/');
+    ui.entryDraft = null;
+    closeSheet({ restoreFocus: false });
+    render();
+    showToast(`Treino ${w.id} salvo em ${dateLabel}.`, 'check');
+  }
+
+  function requestDeleteEntry() {
+    const d = ui.entryDraft;
+    if (!d) return;
+    openSheet({
+      type: 'confirm',
+      icon: 'trash',
+      title: 'Remover registro?',
+      message: `O treino manual de ${entryDayLabel(d.date)} será apagado do calendário e do resumo.`,
+      confirmLabel: 'Remover',
+      cancelLabel: 'Manter',
+      danger: true,
+      action: { name: 'delete-entry', date: d.date }
+    });
+  }
+
+  function entrySheetHTML() {
+    const d = ui.entryDraft;
+    if (!d) return null;
+    const w = WORKOUT_MAP[d.workoutId] || WORKOUTS[0];
+    const workoutBtns = WORKOUTS.map(x => `<button type="button" class="entry-workout ${x.id === w.id ? 'is-active' : ''}" data-action="entry-workout" data-workout="${x.id}" data-focus-key="entry-workout-${x.id}" aria-pressed="${x.id === w.id}" aria-label="Treino ${x.id}">${x.id}</button>`).join('');
+    const weightRows = w.exercises.map(ex => {
+      const val = weightValue(d.weights, ex.id);
+      return `<label class="entry-load-row">
+        <span class="entry-load-name">${esc(ex.name)}</span>
+        <span class="load-field entry-load-field">
+          <input type="text" class="load-input" inputmode="decimal" autocomplete="off" enterkeyhint="done" data-entry-weight="${ex.id}" value="${val != null ? fmtKgNum(val) : ''}" placeholder="0" aria-label="Carga em kg em ${esc(ex.name)}">
+          <span class="load-unit" aria-hidden="true">kg</span>
+        </span>
+      </label>`;
+    }).join('');
+    const replaceNote = d.existed && !d.existedManual
+      ? `<p class="entry-warn">${ic('info')} Este dia já tem um registro do app. Salvar aqui substitui o dia por um registro editado à mão.</p>`
+      : '';
+    return `<div class="sheet-grab"></div>
+      <div class="sheet-head">
+        <div>
+          <p class="kicker">Registro retroativo</p>
+          <h2 class="sheet-title" id="sheetTitle">${d.existed ? 'Editar treino' : 'Adicionar treino'}</h2>
+        </div>
+        ${closeButtonHTML()}
+      </div>
+      <p class="sheet-sub">${esc(cap(entryDayLabel(d.date)))} · preencha o que lembrar. O treino entra no calendário e no resumo como concluído.</p>
+      ${replaceNote}
+      <div class="entry-block">
+        <p class="entry-label">Treino</p>
+        <div class="entry-workouts" role="group" aria-label="Treino do dia">${workoutBtns}</div>
+        <p class="entry-workout-name">${esc(w.name)} · ${plural(w.exercises.length, 'exercício', 'exercícios')} · ${w.exercises.reduce((a, ex) => a + ex.sets, 0)} séries</p>
+      </div>
+      <div class="entry-grid">
+        <label class="entry-field"><span>Duração (min)</span><input type="text" inputmode="decimal" autocomplete="off" enterkeyhint="next" data-entry-duration value="${fmtKgNum(d.durationMin)}" placeholder="45" aria-label="Duração do treino em minutos"><em>min</em></label>
+        <label class="entry-field"><span>Cardio (min)</span><input type="text" inputmode="decimal" autocomplete="off" enterkeyhint="next" data-entry-cardio value="${d.cardioMin > 0 ? fmtKgNum(d.cardioMin) : ''}" placeholder="0" aria-label="Cardio em minutos"><em>min</em></label>
+      </div>
+      <div class="entry-block">
+        <p class="entry-label">Cargas <small>opcional · kg</small></p>
+        <div class="entry-loads">${weightRows}</div>
+      </div>
+      <div class="entry-actions">
+        <button type="button" class="primary-btn" data-action="save-entry" data-focus-key="save-entry">${ic('check')} ${d.existed ? 'Salvar alterações' : 'Adicionar ao calendário'}</button>
+        ${d.existedManual ? `<button type="button" class="ghost-btn" data-action="delete-entry" data-focus-key="delete-entry">${ic('trash')} Remover registro</button>` : ''}
+        <button type="button" class="ghost-btn" data-action="close-sheet" data-focus-key="entry-cancel">Cancelar</button>
+      </div>`;
   }
 
   // -------------------------------------------------------------------------
@@ -1256,9 +1540,10 @@
     const ready = elapsed >= targetMs;
     const pct = Math.min(100, (elapsed / targetMs) * 100);
     const restState = ready ? 'ready' : set.rest.running ? 'running' : elapsed > 0 ? 'paused' : 'idle';
-    const stateLabel = ready ? 'Pronto' : set.rest.running ? 'Descansando' : elapsed > 0 ? 'Pausado' : `Meta ${ex.restSec}s`;
+    const alarming = !!(ready && alarm && alarm.kind === 'rest' && alarm.exId === ex.id && alarm.setId === i);
+    const stateLabel = ready ? (alarming ? 'Toque para parar' : 'Pronto') : set.rest.running ? 'Descansando' : elapsed > 0 ? 'Pausado' : `Meta ${ex.restSec}s`;
     const dis = locked ? 'disabled' : '';
-    return `<div class="set-card ${set.done ? 'is-done' : ''} ${restState === 'running' ? 'is-resting' : ''} ${restState === 'ready' ? 'is-ready' : ''}">
+    return `<div class="set-card ${set.done ? 'is-done' : ''} ${restState === 'running' ? 'is-resting' : ''} ${restState === 'ready' ? 'is-ready' : ''} ${alarming ? 'is-alarming' : ''}">
       <div class="set-main">
         <button type="button" class="set-check ${set.done ? 'done' : ''}" data-action="toggle-set" data-ex="${ex.id}" data-set="${i}" data-focus-key="set-${ex.id}-${i}" aria-pressed="${set.done}" aria-label="${set.done ? 'Desmarcar' : 'Concluir'} série ${i + 1}" ${dis}>${set.done ? ic('check') : i + 1}</button>
         <div class="set-info">
@@ -1269,7 +1554,7 @@
           <span class="reps-number" data-reps-num>${set.reps != null ? set.reps : '–'}</span><span class="reps-word">reps</span>${ic('chevron-down')}
         </button>
       </div>
-      <div class="rest-strip" data-rest-state="${restState}" data-ex="${ex.id}" data-set="${i}">
+      <div class="rest-strip ${alarming ? 'is-alarming' : ''}" data-rest-state="${restState}" data-ex="${ex.id}" data-set="${i}">
         <span class="rest-icon" aria-hidden="true">${ic('timer')}</span>
         <div class="rest-main">
           <div class="rest-line"><span class="rest-label">Descanso</span><span class="rest-state" data-rest-state-label>${stateLabel}</span></div>
@@ -1356,7 +1641,7 @@
     else if (elapsed > 0) status = `<p class="cardio-status">Cardio pausado · alvo de ${c.targetMin} min</p>`;
     else status = `<p class="cardio-status">Escolha o tempo e comece depois da musculação.</p>`;
     const presets = CARDIO_PRESETS.map(min => `<button type="button" class="preset-chip ${c.targetMin === min ? 'is-active' : ''}" data-action="set-cardio-preset" data-min="${min}" data-focus-key="preset-${min}" aria-pressed="${c.targetMin === min}" ${canChangePreset ? '' : 'disabled'}>${min}<small>min</small></button>`).join('');
-    return `<section class="card cardio-card ${locked ? 'is-locked' : ''}" aria-label="Cardio depois da musculação">
+    return `<section class="card cardio-card ${locked ? 'is-locked' : ''} ${alarm && alarm.kind === 'cardio' ? 'is-alarming' : ''}" aria-label="Cardio depois da musculação">
       <div class="cardio-head">
         <span class="head-icon" aria-hidden="true">${ic('heart')}</span>
         <div class="cardio-head-copy">
@@ -1485,11 +1770,12 @@
       const live = entry.live || (isToday && state.session && state.session.date === key && !state.session.finished);
       const status = entry.complete ? 'Concluído' : live ? 'Em andamento' : 'Parcial';
       const loads = entryWeightsList(entry);
+      const editable = key < todayK;
       return `<section class="card day-detail has-session" aria-label="Treino de ${esc(label)}">
         <div class="detail-head">
           <div class="detail-letter" aria-hidden="true">${entry.workoutId}</div>
           <div class="detail-title">
-            <p class="kicker">${esc(label)}</p>
+            <p class="kicker">${esc(label)}${entry.manual ? ` <span class="manual-tag">Manual</span>` : ''}</p>
             <h3>${w.name} · Treino ${entry.workoutId}</h3>
           </div>
           <span class="status-badge ${entry.complete ? 'done' : ''}">${entry.complete ? ic('check') : ''}${status}</span>
@@ -1504,19 +1790,27 @@
           <div class="load-chips">${loads.map(l => `<span class="load-chip"><span>${esc(l.name)}</span><strong>${fmtKg(l.value)}</strong></span>`).join('')}</div>
         </div>` : ''}
         <p class="detail-foot">${ic('dumbbell')} ${plural(w.exercises.length, 'exercício', 'exercícios')} no treino ${entry.workoutId}${entry.cardioSec > 0 ? ` · cardio ${fmtCardioStat(entry.cardioSec)}` : ''}</p>
+        ${editable ? `<div class="detail-actions">
+          <button type="button" class="soft-btn" data-action="open-entry-editor" data-date="${key}" data-focus-key="edit-entry-${key}">${ic('edit')} Editar registro</button>
+        </div>` : ''}
       </section>`;
     }
     const isFuture = key > todayK;
     const isToday = key === todayK;
-    const title = isFuture ? 'Ainda vem aí.' : isToday ? 'Hoje está em aberto.' : 'Dia de descanso.';
-    const copy = isFuture ? 'Quando o dia chegar, seu treino e seu registro aparecem aqui.' : isToday ? 'Seu treino de hoje ainda não foi registrado. Bora começar?' : 'Recuperar também faz parte do processo.';
+    const title = isFuture ? 'Ainda vem aí.' : isToday ? 'Hoje está em aberto.' : 'Dia sem registro.';
+    const copy = isFuture
+      ? 'Quando o dia chegar, seu treino e seu registro aparecem aqui.'
+      : isToday
+        ? 'Seu treino de hoje ainda não foi registrado. Bora começar?'
+        : 'Sem treino registrado neste dia. Você pode adicionar um treino retroativo para completar seu histórico.';
     const action = isToday ? `<button type="button" class="soft-btn accent" data-action="go-workout" data-focus-key="empty-go-workout">${ic('play')} Ir para o treino</button>` : '';
+    const pastAction = key < todayK ? `<button type="button" class="soft-btn accent" data-action="open-entry-editor" data-date="${key}" data-focus-key="add-entry-${key}">${ic('plus')} Adicionar treino</button>` : '';
     return `<section class="card day-detail is-empty" aria-label="${esc(label)}">
       <div class="empty-copy">
         <p class="kicker">${esc(label)}</p>
         <h3>${title}</h3>
         <p>${copy}</p>
-        ${action}
+        ${action}${pastAction}
       </div>
       <img class="empty-art" src="assets/art.webp" alt="" width="59" height="124" loading="lazy">
     </section>`;
@@ -1869,19 +2163,19 @@
             <div class="settings-row" data-sound-row>
               <span class="row-ic" aria-hidden="true">${ic('music')}</span>
               <div class="settings-row-copy">
-                <strong>Beep suave no fim do descanso</strong>
-                <p>Um toque curto e baixinho avisa quando os 60s acabam, mixado por cima da sua música — o app não pausa nem troca a playlist. O cronômetro continua contando se você passar do minuto.</p>
+                <strong>Alarme no fim do descanso</strong>
+                <p>Quando os 60s acabam, um beep suave toca repetidamente e a tela pulsa até você tocar em qualquer lugar para parar. O som é mixado por cima da sua música — o app não pausa nem troca a playlist. O cronômetro continua contando se você passar do minuto.</p>
                 <button type="button" class="inline-test-btn" data-action="test-sound" data-focus-key="test-sound">${ic('play')} Testar som</button>
               </div>
-              <button type="button" class="switch ${sound ? 'on' : ''}" role="switch" aria-checked="${sound}" aria-label="Aviso sonoro no fim do descanso" data-action="toggle-sound" data-focus-key="toggle-sound"><span></span></button>
+              <button type="button" class="switch ${sound ? 'on' : ''}" role="switch" aria-checked="${sound}" aria-label="Alarme sonoro no fim do descanso" data-action="toggle-sound" data-focus-key="toggle-sound"><span></span></button>
             </div>
             <div class="settings-row">
               <span class="row-ic" aria-hidden="true">${ic('music')}</span>
-              <div class="settings-row-copy"><strong>Sua música não para</strong><p>O app nunca chama pausa na sua mídia: o beep é gerado no próprio navegador e se mistura à playlist que estiver tocando. No iPhone, ele respeita o modo silencioso.</p></div>
+              <div class="settings-row-copy"><strong>Sua música não para</strong><p>O app nunca chama pausa na sua mídia: o alarme é gerado no próprio navegador e se mistura à playlist que estiver tocando. No iPhone, ele respeita o modo silencioso.</p></div>
             </div>
             <div class="settings-row">
               <span class="row-ic" aria-hidden="true">${ic('moon')}</span>
-              <div class="settings-row-copy"><strong>Funciona em segundo plano</strong><p>Os tempos usam o relógio real do iPhone. Se o iOS pausar o app, os cronômetros continuam certos quando você voltar e o beep toca na hora em que o descanso terminar com o app aberto.</p></div>
+              <div class="settings-row-copy"><strong>Funciona em segundo plano</strong><p>Os tempos usam o relógio real do iPhone. Se o iOS pausar o app, os cronômetros continuam certos quando você voltar e o alarme toca na hora em que o descanso terminar com o app aberto.</p></div>
             </div>
             <div class="settings-row">
               <span class="row-ic" aria-hidden="true">${ic('phone')}</span>
@@ -2036,7 +2330,7 @@
       <div class="month-weekdays" aria-hidden="true">${WEEK_INITIALS.map(l => `<span>${l}</span>`).join('')}</div>
       <div class="month-grid" role="group" aria-label="Dias de ${MONTHS[month]} de ${year}">${cells.join('')}</div>
       <div class="month-legend"><span><i class="legend-letter" aria-hidden="true">A</i> treino realizado</span><span><i class="legend-dot" aria-hidden="true"></i> hoje</span></div>
-      <p class="month-hint">${entries.length ? 'Toque em um dia para ver os detalhes do treino.' : 'Nenhum treino registrado neste mês ainda.'}</p>`;
+      <p class="month-hint">${entries.length ? 'Toque em um dia para ver os detalhes. Em dias passados dá para adicionar ou editar o treino.' : 'Nenhum treino registrado ainda. Toque em um dia passado para adicionar um treino retroativo.'}</p>`;
   }
 
   function finishedSheetHTML() {
@@ -2080,8 +2374,8 @@
       <div class="about-points">
         <p>${ic('check')} 5 treinos full body, com 29 exercícios na rotina e variação de supino</p>
         <p>${ic('check')} Tempo total da sessão, stopwatch de descanso em cada série e cardio de 15, 20, 30 ou 40 min</p>
-        <p>${ic('check')} Repetições de 3 a 12 por série, carga em kg por exercício e resumo semanal na aba Calendário</p>
-        <p>${ic('check')} Beep suave ao fim de cada descanso, por cima da sua música: a playlist não para</p>
+        <p>${ic('check')} Repetições de 3 a 12 por série, carga em kg por exercício, resumo semanal e treinos retroativos no calendário</p>
+        <p>${ic('check')} Alarme sonoro e visual no fim do descanso, por cima da sua música: toque na tela para parar</p>
       </div>
       <div class="about-install">
         <strong>${ic('share')} Colocar na Tela de Início</strong>
@@ -2120,6 +2414,7 @@
       case 'picker': return workoutPickerHTML();
       case 'confirm': return confirmSheetHTML(sheet);
       case 'month': return monthSheetHTML();
+      case 'entry': return entrySheetHTML();
       case 'finished': return finishedSheetHTML();
       case 'about': return aboutSheetHTML();
       case 'routine': return routineSheetHTML();
@@ -2274,16 +2569,16 @@
     if (s.finished) return;
 
     const w = WORKOUT_MAP[s.workoutId] || WORKOUTS[0];
-    let restJustReady = false;
+    let restJustReady = null;
     let needsRender = false;
     w.exercises.forEach(ex => {
       const st = s.exercises[ex.id];
       if (!st) return;
       const targetMs = ex.restSec * 1000;
-      st.sets.forEach(set => {
+      st.sets.forEach((set, idx) => {
         if (set.rest.running && !set.rest.alerted && timerElapsed(set.rest, now) >= targetMs) {
           set.rest.alerted = true;
-          restJustReady = true;
+          restJustReady = { exId: ex.id, setId: idx };
           needsRender = true;
         }
       });
@@ -2311,11 +2606,11 @@
       render();
       updateWakeLock();
       if (cardioJustDone) {
-        playBeep();
-        showToast(`Cardio concluído · ${c.targetMin} min`, 'check');
+        startAlarm({ kind: 'cardio' });
+        showToast(`Cardio concluído · ${c.targetMin} min — toque para parar o alarme`, 'check');
       } else if (restJustReady) {
-        playBeep();
-        showToast('Descanso pronto — próxima série!', 'timer');
+        startAlarm({ kind: 'rest', exId: restJustReady.exId, setId: restJustReady.setId });
+        showToast('Descanso pronto — toque para parar o alarme!', 'timer');
       }
     }
   }
@@ -2429,9 +2724,14 @@
       case 'month-prev': stepMonth(-1); break;
       case 'month-next': stepMonth(1); break;
       case 'month-select-day': monthSelectDay(el.dataset.date); break;
+      case 'open-entry-editor': openEntryEditor(el.dataset.date); break;
+      case 'entry-workout': chooseEntryWorkout(el.dataset.workout); break;
+      case 'save-entry': saveEntryFromDraft(); break;
+      case 'delete-entry': requestDeleteEntry(); break;
       case 'toggle-keepawake': toggleKeepAwake(); break;
       case 'toggle-sound': toggleSound(); break;
       case 'test-sound': testSound(); break;
+      case 'stop-alarm': stopAlarm(); break;
       case 'open-routine': openSheet({ type: 'routine' }); break;
       case 'confirm-delete-all':
         openSheet({
@@ -2514,6 +2814,8 @@
     ui.selectedDate = dateKey();
     ui.weekOffset = 0;
     ensureExpandedInitial();
+    // Persiste os padrões dos campos novos (som, cargas) sem tocar no que já existe.
+    saveState();
 
     document.addEventListener('click', handleActionClick);
     document.addEventListener('keydown', handleKeydown);
@@ -2522,6 +2824,11 @@
     // O iOS só libera áudio depois de um gesto: destrava o contexto no primeiro toque/tecla.
     ['pointerdown', 'touchstart', 'keydown'].forEach(evt => {
       document.addEventListener(evt, unlockAudio, { capture: true, passive: true });
+    });
+    // O alarme do descanso/cardio só para quando o usuário toca na tela (ou tecla algo).
+    const dismissAlarm = () => { if (alarm) stopAlarm(); };
+    ['pointerdown', 'touchstart', 'keydown'].forEach(evt => {
+      document.addEventListener(evt, dismissAlarm, { capture: true, passive: true });
     });
 
     let scrollTicking = false;
