@@ -1,7 +1,7 @@
 /* Service Worker — Lock in bitch. We're getting hot!
    Estratégia: rede primeiro (sempre pega a versão mais nova quando há internet)
    e cache como reserva (funciona 100% offline depois da primeira visita). */
-const CACHE = 'lockin-shell-v6';
+const CACHE = 'lockin-shell-v7';
 const SHELL = [
   "./",
   "index.html",

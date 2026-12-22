@@ -264,8 +264,8 @@
   }
 
   // -------------------------------------------------------------------------
-  // Alarme sonoro: tom de telefone de linha via Web Audio API, mixado por cima
-  // da música (nunca pausa nem troca a mídia de quem está tocando).
+  // Alarme sonoro: bipe de despertador digital via Web Audio API, mixado por
+  // cima da música (nunca pausa nem troca a mídia de quem está tocando).
   // -------------------------------------------------------------------------
   let audioCtx = null;
   let audioUnlocked = false;
@@ -304,39 +304,61 @@
       } catch (err) { /* ignora */ }
     }
   }
-  function ringNote(ctx, out, at, dur, peak) {
-    // Badalada de telefone de linha: dois tons senoidais próximos (880/960 Hz)
-    // com tremolo suave, sem onda quadrada — menos metálico e menos agressivo.
-    const gain = ctx.createGain();
-    const base = peak * 0.64;
-    const depth = peak * 0.36;
-    gain.gain.setValueAtTime(0.0001, at);
-    gain.gain.exponentialRampToValueAtTime(base, at + 0.02);
-    gain.gain.setValueAtTime(base, at + Math.max(0.04, dur - 0.07));
-    gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
-    gain.connect(out);
-    [880, 960].forEach((freq, idx) => {
+  // Despertador digital: 2048 Hz (frequência de cristal de relógio) com
+  // harmônicos em 4096/6144 Hz, timbre "bip" de relógio de mesa. A proporção
+  // dos harmônicos foi medida de uma gravação de despertador digital: o 2º e o
+  // 3º harmônicos dominam (os más audíveis) e o fundamental fica bem baixo.
+  const ALARM_F0 = 2048;
+  const ALARM_PARTS = [
+    [1, 0.133],
+    [2, 1.000],
+    [3, 0.965],
+    [4, 0.098],
+    [5, 0.037]
+  ];
+  // Ganho por harmônico: a soma dos senos tem pico ~2,02; com 0,47 o pico
+  // final fica em ~0,95 (bem alto, sem estourar/clipar).
+  const ALARM_TONE_GAIN = 0.47;
+  const ALARM_BEEP_GAP = 0.125; // 4 bips por segundo, como o despertador
+  const ALARM_BEEPS = 4;
+
+  function alarmBurst(ctx, out, startAt) {
+    const bank = ctx.createGain();
+    bank.gain.value = 0;
+    bank.connect(out);
+    const oscs = ALARM_PARTS.map(([mult, rel], idx) => {
       const osc = ctx.createOscillator();
-      const mix = ctx.createGain();
+      const g = ctx.createGain();
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, at);
-      mix.gain.value = idx === 0 ? 1 : 0.7;
-      osc.connect(mix);
-      mix.connect(gain);
-      osc.start(at);
-      osc.stop(at + dur + 0.03);
-      osc.onended = () => { try { mix.disconnect(); osc.disconnect(); } catch (err) { /* ignora */ } };
+      osc.frequency.setValueAtTime(ALARM_F0 * mult, startAt);
+      g.gain.value = rel * ALARM_TONE_GAIN;
+      osc.connect(g);
+      g.connect(bank);
+      osc.start(startAt);
+      osc.stop(startAt + ALARM_BEEP_GAP * ALARM_BEEPS + 0.14);
+      osc.onended = () => {
+        try { g.disconnect(); osc.disconnect(); } catch (err) { /* ignora */ }
+        if (idx === ALARM_PARTS.length - 1) {
+          try { bank.disconnect(); out.disconnect(); } catch (err) { /* ignora */ }
+        }
+      };
+      return osc;
     });
-    const lfo = ctx.createOscillator();
-    const lfoGain = ctx.createGain();
-    lfo.type = 'sine';
-    lfo.frequency.setValueAtTime(18, at);
-    lfoGain.gain.value = depth;
-    lfo.connect(lfoGain);
-    lfoGain.connect(gain.gain);
-    lfo.start(at);
-    lfo.stop(at + dur + 0.03);
-    lfo.onended = () => { try { lfoGain.disconnect(); lfo.disconnect(); } catch (err) { /* ignora */ } };
+    // Envelope de cada bip: ataque rápido, plateau curto (~58 ms) e queda
+    // abrupta com cauda curta, igual ao "bip" seco do despertador.
+    for (let i = 0; i < ALARM_BEEPS; i++) {
+      const p = startAt + i * ALARM_BEEP_GAP;
+      bank.gain.setValueAtTime(0, p);
+      bank.gain.linearRampToValueAtTime(1, p + 0.003);
+      bank.gain.linearRampToValueAtTime(0.87, p + 0.012);
+      bank.gain.setValueAtTime(0.87, p + 0.058);
+      bank.gain.linearRampToValueAtTime(0.36, p + 0.066);
+      bank.gain.exponentialRampToValueAtTime(0.035, p + 0.118);
+      bank.gain.setValueAtTime(0, p + 0.12);
+    }
+    // Garante a desconexão do banco mesmo se o último onended não disparar.
+    window.setTimeout(() => { try { bank.disconnect(); } catch (err) { /* ignora */ } }, (ALARM_BEEP_GAP * ALARM_BEEPS + 0.25) * 1000);
+    return oscs;
   }
   function playBeep(force = false) {
     if (!force && state.settings.sound === false) return;
@@ -349,9 +371,7 @@
         const out = ctx.createGain();
         out.gain.value = 1;
         out.connect(ctx.destination);
-        // Duas badaladas curtas, como um telefone de linha tocando.
-        ringNote(ctx, out, t, 0.34, 0.48);
-        ringNote(ctx, out, t + 0.46, 0.34, 0.48);
+        alarmBurst(ctx, out, t);
       } catch (err) { /* áudio indisponível */ }
     };
     if (ctx.state === 'suspended') {
@@ -365,7 +385,7 @@
   // Alarme do descanso/cardio: repete o beep e pulsa a tela até o usuário
   // tocar em qualquer lugar. Não pausa nem interfere na música.
   // -------------------------------------------------------------------------
-  const ALARM_REPEAT_MS = 1100;
+  const ALARM_REPEAT_MS = 1000;
   let alarm = null;
   let alarmTimeout = null;
 
@@ -1190,7 +1210,7 @@
   function testSound() {
     unlockAudio();
     playBeep(true);
-    showToast('Alarme de teste: alto e mixado por cima da música.', 'music');
+    showToast('Alarme de teste: bipe de despertador, alto e mixado por cima da música.', 'music');
   }
 
   // -------------------------------------------------------------------------
