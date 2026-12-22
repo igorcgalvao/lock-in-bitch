@@ -264,8 +264,8 @@
   }
 
   // -------------------------------------------------------------------------
-  // Aviso sonoro: beep curto e suave via Web Audio API, mixado por cima da
-  // música (nunca pausa nem troca a mídia de quem está tocando).
+  // Alarme sonoro: tom de telefone de linha via Web Audio API, mixado por cima
+  // da música (nunca pausa nem troca a mídia de quem está tocando).
   // -------------------------------------------------------------------------
   let audioCtx = null;
   let audioUnlocked = false;
@@ -304,20 +304,39 @@
       } catch (err) { /* ignora */ }
     }
   }
-  function beepNote(ctx, out, freq, at, dur, peak, type = 'square') {
-    const osc = ctx.createOscillator();
+  function ringNote(ctx, out, at, dur, peak) {
+    // Badalada de telefone de linha: dois tons senoidais próximos (880/960 Hz)
+    // com tremolo suave, sem onda quadrada — menos metálico e menos agressivo.
     const gain = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, at);
+    const base = peak * 0.64;
+    const depth = peak * 0.36;
     gain.gain.setValueAtTime(0.0001, at);
-    gain.gain.exponentialRampToValueAtTime(peak, at + 0.012);
-    gain.gain.setValueAtTime(peak, at + Math.max(0.02, dur - 0.05));
+    gain.gain.exponentialRampToValueAtTime(base, at + 0.02);
+    gain.gain.setValueAtTime(base, at + Math.max(0.04, dur - 0.07));
     gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
-    osc.connect(gain);
     gain.connect(out);
-    osc.start(at);
-    osc.stop(at + dur + 0.03);
-    osc.onended = () => { try { gain.disconnect(); osc.disconnect(); } catch (err) { /* ignora */ } };
+    [880, 960].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const mix = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, at);
+      mix.gain.value = idx === 0 ? 1 : 0.7;
+      osc.connect(mix);
+      mix.connect(gain);
+      osc.start(at);
+      osc.stop(at + dur + 0.03);
+      osc.onended = () => { try { mix.disconnect(); osc.disconnect(); } catch (err) { /* ignora */ } };
+    });
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(18, at);
+    lfoGain.gain.value = depth;
+    lfo.connect(lfoGain);
+    lfoGain.connect(gain.gain);
+    lfo.start(at);
+    lfo.stop(at + dur + 0.03);
+    lfo.onended = () => { try { lfoGain.disconnect(); lfo.disconnect(); } catch (err) { /* ignora */ } };
   }
   function playBeep(force = false) {
     if (!force && state.settings.sound === false) return;
@@ -330,18 +349,9 @@
         const out = ctx.createGain();
         out.gain.value = 1;
         out.connect(ctx.destination);
-        // Alarme alto e cortante (onda quadrada + senoide brilhante), mixado por
-        // cima da música: três toques rápidos em sequência, bem audíveis.
-        const seq = [
-          [880, 0.13, 0.34],
-          [1174.66, 0.13, 0.36],
-          [1567.98, 0.26, 0.42]
-        ];
-        seq.forEach(([freq, dur, peak], i) => {
-          const at = t + i * 0.17;
-          beepNote(ctx, out, freq, at, dur, peak, 'square');
-          beepNote(ctx, out, freq * 2, at, dur, peak * 0.22, 'sine');
-        });
+        // Duas badaladas curtas, como um telefone de linha tocando.
+        ringNote(ctx, out, t, 0.34, 0.48);
+        ringNote(ctx, out, t + 0.46, 0.34, 0.48);
       } catch (err) { /* áudio indisponível */ }
     };
     if (ctx.state === 'suspended') {
