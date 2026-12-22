@@ -202,6 +202,68 @@
   }
 
   // -------------------------------------------------------------------------
+  // Repetições por série — guardadas no histórico por exercício
+  // -------------------------------------------------------------------------
+  function parseRepsInput(raw) {
+    const txt = String(raw == null ? '' : raw).trim();
+    if (!txt) return { empty: true, value: [] };
+    const parts = txt.split(/[\s,;xX·+\/\\-]+/).filter(Boolean);
+    if (!parts.length) return { empty: true, value: [] };
+    const vals = [];
+    for (const p of parts) {
+      if (!/^\d{1,2}$/.test(p)) return { invalid: true };
+      const n = Number(p);
+      if (!Number.isInteger(n) || n < 1 || n > 30) return { invalid: true };
+      vals.push(n);
+      if (vals.length > 12) return { invalid: true };
+    }
+    return { value: vals };
+  }
+  function cleanReps(reps, workoutId) {
+    const out = {};
+    const w = WORKOUT_MAP[workoutId];
+    if (!w || !reps || typeof reps !== 'object' || Array.isArray(reps)) return out;
+    w.exercises.forEach(ex => {
+      const arr = Array.isArray(reps[ex.id]) ? reps[ex.id] : [];
+      const vals = [];
+      for (const raw of arr) {
+        if (vals.length >= ex.sets) break;
+        if (raw == null || raw === '') continue;
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 1 || n > 30) break;
+        vals.push(n);
+      }
+      if (vals.length) out[ex.id] = vals;
+    });
+    return out;
+  }
+  function repsInputValue(arr) {
+    return Array.isArray(arr) && arr.length ? arr.join(', ') : '';
+  }
+  function sessionReps(s) {
+    const out = {};
+    const w = WORKOUT_MAP[s && s.workoutId];
+    if (!w || !s.exercises) return out;
+    w.exercises.forEach(ex => {
+      const st = s.exercises[ex.id];
+      if (!st || !Array.isArray(st.sets)) return;
+      const vals = st.sets.filter(x => x && x.done && x.reps != null).map(x => Number(x.reps)).filter(n => Number.isInteger(n) && n >= 1 && n <= 30);
+      if (vals.length) out[ex.id] = vals.slice(0, ex.sets);
+    });
+    return out;
+  }
+  function entryRepsList(entry) {
+    const w = WORKOUT_MAP[entry && entry.workoutId] || WORKOUTS[0];
+    const reps = cleanReps(entry && entry.reps, entry && entry.workoutId);
+    const list = [];
+    w.exercises.forEach(ex => {
+      const arr = reps[ex.id];
+      if (arr && arr.length) list.push({ exId: ex.id, name: ex.name, sets: arr, max: Math.max.apply(null, arr), total: arr.reduce((a, n) => a + n, 0) });
+    });
+    return list;
+  }
+
+  // -------------------------------------------------------------------------
   // Aviso sonoro: beep curto e suave via Web Audio API, mixado por cima da
   // música (nunca pausa nem troca a mídia de quem está tocando).
   // -------------------------------------------------------------------------
@@ -242,19 +304,20 @@
       } catch (err) { /* ignora */ }
     }
   }
-  function beepNote(ctx, out, freq, at, dur, peak) {
+  function beepNote(ctx, out, freq, at, dur, peak, type = 'square') {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.type = 'sine';
+    osc.type = type;
     osc.frequency.setValueAtTime(freq, at);
     gain.gain.setValueAtTime(0.0001, at);
-    gain.gain.exponentialRampToValueAtTime(peak, at + 0.02);
+    gain.gain.exponentialRampToValueAtTime(peak, at + 0.012);
+    gain.gain.setValueAtTime(peak, at + Math.max(0.02, dur - 0.05));
     gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
     osc.connect(gain);
     gain.connect(out);
     osc.start(at);
     osc.stop(at + dur + 0.03);
-    osc.onended = () => { try { gain.disconnect(); } catch (err) { /* ignora */ } };
+    osc.onended = () => { try { gain.disconnect(); osc.disconnect(); } catch (err) { /* ignora */ } };
   }
   function playBeep(force = false) {
     if (!force && state.settings.sound === false) return;
@@ -265,11 +328,20 @@
       try {
         const t = ctx.currentTime + 0.03;
         const out = ctx.createGain();
-        out.gain.value = 0.9;
+        out.gain.value = 1;
         out.connect(ctx.destination);
-        // Dois toques suaves e curtos (Sol5 → Dó6), em volume baixo.
-        beepNote(ctx, out, 783.99, t, 0.24, 0.07);
-        beepNote(ctx, out, 1046.5, t + 0.2, 0.32, 0.06);
+        // Alarme alto e cortante (onda quadrada + senoide brilhante), mixado por
+        // cima da música: três toques rápidos em sequência, bem audíveis.
+        const seq = [
+          [880, 0.13, 0.34],
+          [1174.66, 0.13, 0.36],
+          [1567.98, 0.26, 0.42]
+        ];
+        seq.forEach(([freq, dur, peak], i) => {
+          const at = t + i * 0.17;
+          beepNote(ctx, out, freq, at, dur, peak, 'square');
+          beepNote(ctx, out, freq * 2, at, dur, peak * 0.22, 'sine');
+        });
       } catch (err) { /* áudio indisponível */ }
     };
     if (ctx.state === 'suspended') {
@@ -283,7 +355,7 @@
   // Alarme do descanso/cardio: repete o beep e pulsa a tela até o usuário
   // tocar em qualquer lugar. Não pausa nem interfere na música.
   // -------------------------------------------------------------------------
-  const ALARM_REPEAT_MS = 1500;
+  const ALARM_REPEAT_MS = 1100;
   let alarm = null;
   let alarmTimeout = null;
 
@@ -382,10 +454,19 @@
     if (!raw || typeof raw !== 'object') return defaultState();
     const base = defaultState();
     const rawSettings = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
+    const rawHistory = raw.history && typeof raw.history === 'object' && !Array.isArray(raw.history) ? raw.history : {};
+    const history = {};
+    Object.keys(rawHistory).forEach(key => {
+      const e = rawHistory[key];
+      if (!e || typeof e !== 'object' || Array.isArray(e)) return;
+      const copy = { ...e };
+      copy.reps = cleanReps(e.reps, e.workoutId);
+      history[key] = copy;
+    });
     const state = {
       ...base,
       ...raw,
-      history: raw.history && typeof raw.history === 'object' ? raw.history : {},
+      history,
       settings: { ...base.settings, ...rawSettings }
     };
     // Campos novos são opcionais: estados antigos ganham os padrões sem perder nada.
@@ -521,6 +602,7 @@
       cardioSec: stats.cardioSec,
       cardioTargetMin: s.cardio.targetMin,
       weights: cleanWeights(s.weights),
+      reps: sessionReps(s),
       complete: !!s.finished,
       finishedAt: s.finishedAt || null,
       updatedAt: Date.now()
@@ -547,6 +629,7 @@
           cardioSec: stats.cardioSec,
           cardioTargetMin: s.cardio.targetMin,
           weights: cleanWeights(s.weights),
+          reps: sessionReps(s),
           complete: !!s.finished,
           finishedAt: s.finishedAt || null,
           live: !s.finished
@@ -790,6 +873,7 @@
     const set = s.exercises[sheet.exId] && s.exercises[sheet.exId].sets[sheet.setIndex];
     if (set) set.reps = null;
     closeSheet();
+    if (set && set.done) syncHistory();
     saveState();
     render();
   }
@@ -857,10 +941,14 @@
     if (set.rest.running) {
       pauseTimer(set.rest, now);
     } else {
+      const targetMs = getExerciseDef(exId).restSec * 1000;
+      const elapsed = timerElapsed(set.rest, now);
+      // O descanso termina na meta: não volta a contar depois de pronto.
+      if (elapsed >= targetMs || set.rest.alerted) return;
       ensureSessionRunning(now);
       pauseAllRestTimers(now);
       startTimer(set.rest, now);
-      set.rest.alerted = set.rest.accumulatedMs >= getExerciseDef(exId).restSec * 1000;
+      set.rest.alerted = false;
     }
     syncHistory();
     saveState();
@@ -1030,6 +1118,10 @@
         hardResetAll();
         break;
       }
+      case 'import-backup': {
+        applyBackupImport(action.state);
+        break;
+      }
       case 'delete-entry': {
         if (action.date && state.history[action.date] && state.history[action.date].manual) {
           delete state.history[action.date];
@@ -1088,7 +1180,84 @@
   function testSound() {
     unlockAudio();
     playBeep(true);
-    showToast('Beep de teste: suave e por cima da música.', 'music');
+    showToast('Alarme de teste: alto e mixado por cima da música.', 'music');
+  }
+
+  // -------------------------------------------------------------------------
+  // Backup: exporta/importa histórico, ajustes e sessão em um JSON local
+  // -------------------------------------------------------------------------
+  function exportBackup() {
+    try {
+      const payload = {
+        app: 'lock-in-bitch',
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        state: JSON.parse(JSON.stringify(state))
+      };
+      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `lock-in-bitch-backup-${dateKey()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast('Backup exportado.', 'download');
+    } catch (err) {
+      showToast('Não foi possível exportar o backup.', 'info');
+    }
+  }
+
+  async function importBackupFile(file) {
+    if (!file) return;
+    try {
+      if (file.size > 5 * 1024 * 1024) throw new Error('Arquivo muito grande');
+      const data = JSON.parse(await file.text());
+      const raw = data && typeof data === 'object' && data.state && typeof data.state === 'object' ? data.state : data;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (!raw.history && !raw.session && !raw.settings)) {
+        throw new Error('Formato não reconhecido');
+      }
+      const next = normalizeState(raw);
+      const count = Object.keys(next.history || {}).length;
+      openSheet({
+        type: 'confirm',
+        icon: 'upload',
+        title: 'Importar backup?',
+        message: `O arquivo tem ${plural(count, 'treino registrado', 'treinos registrados')}. Importar substitui o histórico, os ajustes e o treino de hoje deste aparelho.`,
+        confirmLabel: 'Importar backup',
+        cancelLabel: 'Cancelar',
+        danger: true,
+        action: { name: 'import-backup', state: next }
+      });
+    } catch (err) {
+      showToast('Arquivo de backup inválido ou corrompido.', 'info');
+    }
+  }
+
+  function applyBackupImport(raw) {
+    const imported = normalizeState(raw);
+    const todayK = dateKey();
+    stopAlarm();
+    state = imported;
+    // Sessão de outro dia não é reexecutada: o histórico já guarda o treino.
+    if (state.session && (!WORKOUT_MAP[state.session.workoutId] || state.session.date !== todayK)) state.session = null;
+    if (!state.session) state.session = createSession(nextWorkoutId(), todayK);
+    ui.tab = 'workout';
+    ui.sheet = null;
+    ui.entryDraft = null;
+    ui.expanded = new Set();
+    ui.selectedDate = todayK;
+    ui.weekOffset = 0;
+    ui.monthCursor = null;
+    ui.lastFocused = null;
+    ui.lastFocusedKey = null;
+    ui.lastDayKey = todayK;
+    ensureExpandedInitial();
+    saveState();
+    render();
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    showToast(`Backup importado: ${plural(Object.keys(state.history || {}).length, 'treino', 'treinos')} no histórico.`, 'check');
   }
 
   function exerciseMetaText(ex, load) {
@@ -1120,14 +1289,21 @@
     if (!target || !target.matches) return;
     if (target.matches('[data-load-input]')) {
       setWeightFromInput(target);
-    } else if (target.matches('[data-entry-duration], [data-entry-cardio], [data-entry-weight]')) {
+    } else if (target.matches('[data-entry-duration], [data-entry-cardio], [data-entry-weight], [data-entry-reps]')) {
       syncEntryDraftFromDOM();
     }
   }
 
   function handleChange(e) {
     const target = e.target;
-    if (!target || !target.matches || !target.matches('[data-load-input]')) return;
+    if (!target || !target.matches) return;
+    if (target.matches('[data-backup-file]')) {
+      const file = target.files && target.files[0];
+      target.value = '';
+      importBackupFile(file);
+      return;
+    }
+    if (!target.matches('[data-load-input]')) return;
     const s = state.session;
     if (!s) return;
     const res = parseWeightInput(target.value);
@@ -1252,6 +1428,7 @@
       durationMin: existing ? Math.round(((existing.durationSec || 0) / 60) * 100) / 100 : 45,
       cardioMin: existing ? Math.round(((existing.cardioSec || 0) / 60) * 100) / 100 : 0,
       weights: existing && existing.weights ? { ...cleanWeights(existing.weights) } : {},
+      reps: existing ? cleanReps(existing.reps, base.id) : {},
       existed: !!existing,
       existedManual: !!(existing && existing.manual)
     };
@@ -1291,6 +1468,15 @@
       if (res.empty) delete d.weights[exId];
       else d.weights[exId] = res.value;
     });
+    if (!d.reps || typeof d.reps !== 'object') d.reps = {};
+    sheetEl.querySelectorAll('[data-entry-reps]').forEach(input => {
+      const exId = input.dataset.entryReps;
+      const res = parseRepsInput(input.value);
+      input.classList.toggle('is-invalid', !!res.invalid);
+      if (res.invalid) return;
+      if (res.empty) delete d.reps[exId];
+      else d.reps[exId] = res.value;
+    });
   }
 
   function saveEntryFromDraft() {
@@ -1299,7 +1485,7 @@
     syncEntryDraftFromDOM();
     const sheetEl = $('.sheet');
     if (sheetEl && sheetEl.querySelector('.is-invalid')) {
-      showToast('Confira os valores destacados (minutos e kg).', 'info');
+      showToast('Confira os valores destacados (minutos, kg e repetições).', 'info');
       return;
     }
     const w = WORKOUT_MAP[d.workoutId] || WORKOUTS[0];
@@ -1309,10 +1495,11 @@
       const val = weightValue(d.weights, ex.id);
       if (val != null) weights[ex.id] = val;
     });
+    const reps = cleanReps(d.reps, w.id);
     const durationSec = Math.round(clamp(d.durationMin || 0, 0, MANUAL_MIN_MAX) * 60);
     const cardioSec = Math.round(clamp(d.cardioMin || 0, 0, MANUAL_MIN_MAX) * 60);
-    if (!(durationSec > 0) && !(cardioSec > 0) && !Object.keys(weights).length) {
-      showToast('Informe ao menos duração, cardio ou alguma carga.', 'info');
+    if (!(durationSec > 0) && !(cardioSec > 0) && !Object.keys(weights).length && !Object.keys(reps).length) {
+      showToast('Informe ao menos duração, cardio, carga ou repetições.', 'info');
       return;
     }
     stopAlarm();
@@ -1325,6 +1512,7 @@
       cardioSec,
       cardioTargetMin: cardioSec > 0 ? clamp(Math.round(cardioSec / 60), 1, MANUAL_MIN_MAX) : CARDIO_DEFAULT,
       weights,
+      reps,
       complete: true,
       finishedAt: new Date(`${d.date}T12:00:00`).getTime(),
       updatedAt: Date.now(),
@@ -1360,13 +1548,20 @@
     const workoutBtns = WORKOUTS.map(x => `<button type="button" class="entry-workout ${x.id === w.id ? 'is-active' : ''}" data-action="entry-workout" data-workout="${x.id}" data-focus-key="entry-workout-${x.id}" aria-pressed="${x.id === w.id}" aria-label="Treino ${x.id}">${x.id}</button>`).join('');
     const weightRows = w.exercises.map(ex => {
       const val = weightValue(d.weights, ex.id);
-      return `<label class="entry-load-row">
+      const repsVal = repsInputValue(d.reps && d.reps[ex.id]);
+      return `<div class="entry-load-row">
         <span class="entry-load-name">${esc(ex.name)}</span>
-        <span class="load-field entry-load-field">
-          <input type="text" class="load-input" inputmode="decimal" autocomplete="off" enterkeyhint="done" data-entry-weight="${ex.id}" value="${val != null ? fmtKgNum(val) : ''}" placeholder="0" aria-label="Carga em kg em ${esc(ex.name)}">
-          <span class="load-unit" aria-hidden="true">kg</span>
+        <span class="entry-load-fields">
+          <label class="load-field entry-load-field entry-weight-field">
+            <input type="text" class="load-input" inputmode="decimal" autocomplete="off" enterkeyhint="next" data-entry-weight="${ex.id}" value="${val != null ? fmtKgNum(val) : ''}" placeholder="0" aria-label="Carga em kg em ${esc(ex.name)}">
+            <span class="load-unit" aria-hidden="true">kg</span>
+          </label>
+          <label class="load-field entry-load-field entry-reps-field">
+            <input type="text" class="load-input" inputmode="numeric" autocomplete="off" enterkeyhint="next" data-entry-reps="${ex.id}" value="${esc(repsVal)}" placeholder="${ex.sets} reps" aria-label="Repetições por série em ${esc(ex.name)} (ex.: ${ex.sets} valores separados por vírgula)">
+            <span class="load-unit" aria-hidden="true">reps</span>
+          </label>
         </span>
-      </label>`;
+      </div>`;
     }).join('');
     const replaceNote = d.existed && !d.existedManual
       ? `<p class="entry-warn">${ic('info')} Este dia já tem um registro do app. Salvar aqui substitui o dia por um registro editado à mão.</p>`
@@ -1391,7 +1586,7 @@
         <label class="entry-field"><span>Cardio (min)</span><input type="text" inputmode="decimal" autocomplete="off" enterkeyhint="next" data-entry-cardio value="${d.cardioMin > 0 ? fmtKgNum(d.cardioMin) : ''}" placeholder="0" aria-label="Cardio em minutos"><em>min</em></label>
       </div>
       <div class="entry-block">
-        <p class="entry-label">Cargas <small>opcional · kg</small></p>
+        <p class="entry-label">Cargas e repetições <small>opcional · kg · reps por série</small></p>
         <div class="entry-loads">${weightRows}</div>
       </div>
       <div class="entry-actions">
@@ -1536,7 +1731,7 @@
     const locked = s.finished;
     const targetMs = ex.restSec * 1000;
     const now = Date.now();
-    const elapsed = timerElapsed(set.rest, now);
+    const elapsed = Math.min(timerElapsed(set.rest, now), targetMs);
     const ready = elapsed >= targetMs;
     const pct = Math.min(100, (elapsed / targetMs) * 100);
     const restState = ready ? 'ready' : set.rest.running ? 'running' : elapsed > 0 ? 'paused' : 'idle';
@@ -1770,6 +1965,7 @@
       const live = entry.live || (isToday && state.session && state.session.date === key && !state.session.finished);
       const status = entry.complete ? 'Concluído' : live ? 'Em andamento' : 'Parcial';
       const loads = entryWeightsList(entry);
+      const repsList = entryRepsList(entry);
       const editable = key < todayK;
       return `<section class="card day-detail has-session" aria-label="Treino de ${esc(label)}">
         <div class="detail-head">
@@ -1788,6 +1984,10 @@
         ${loads.length ? `<div class="detail-loads">
           <span class="stat-label">Cargas registradas</span>
           <div class="load-chips">${loads.map(l => `<span class="load-chip"><span>${esc(l.name)}</span><strong>${fmtKg(l.value)}</strong></span>`).join('')}</div>
+        </div>` : ''}
+        ${repsList.length ? `<div class="detail-loads detail-reps">
+          <span class="stat-label">Repetições por série</span>
+          <div class="load-chips">${repsList.map(r => `<span class="load-chip reps-chip"><span>${esc(r.name)}</span><strong>${r.sets.join(' · ')}</strong><small>reps</small></span>`).join('')}</div>
         </div>` : ''}
         <p class="detail-foot">${ic('dumbbell')} ${plural(w.exercises.length, 'exercício', 'exercícios')} no treino ${entry.workoutId}${entry.cardioSec > 0 ? ` · cardio ${fmtCardioStat(entry.cardioSec)}` : ''}</p>
         ${editable ? `<div class="detail-actions">
@@ -1896,6 +2096,7 @@
         start: new Date(ws),
         entries: [],
         weightMax: {},
+        repMax: {},
         totalDurationSec: 0,
         durationCount: 0
       });
@@ -1918,6 +2119,13 @@
           if (!(exId in wk.weightMax) || val > wk.weightMax[exId]) wk.weightMax[exId] = Math.round(val * 100) / 100;
         }
       });
+      const reps = cleanReps(e.reps, e.workoutId);
+      Object.keys(reps).forEach(exId => {
+        const arr = reps[exId];
+        if (!arr || !arr.length) return;
+        const best = Math.max.apply(null, arr);
+        if (!(exId in wk.repMax) || best > wk.repMax[exId]) wk.repMax[exId] = best;
+      });
     });
 
     const weeks = Array.from(weekMap.values()).sort((a, b) => a.startK.localeCompare(b.startK));
@@ -1930,9 +2138,10 @@
       faltas += Math.max(0, WEEKLY_GOAL - wk.entries.length);
     });
 
-    // Melhorias: peso contra a melhor marca anterior do exercício;
+    // Melhorias: peso e repetições contra a melhor marca anterior do exercício;
     // tempo contra a média da semana imediatamente anterior (com treino).
     const bestBefore = {};
+    const bestRepBefore = {};
     let prevAvgSec = null;
     const groups = [];
     weeks.forEach(wk => {
@@ -1952,6 +2161,16 @@
         }
         if (prev == null || val > prev) bestBefore[exId] = val;
       });
+      const repItems = [];
+      Object.keys(wk.repMax || {}).sort().forEach((exId, idx) => {
+        const val = wk.repMax[exId];
+        const prev = bestRepBefore[exId];
+        if (prev != null && val > prev) {
+          repItems.push({ exId, name: exerciseNameById(exId), from: prev, to: val, diff: val - prev, order: idx });
+        }
+        if (prev == null || val > prev) bestRepBefore[exId] = val;
+      });
+      repItems.sort((a, b) => (b.diff - a.diff) || (a.order - b.order));
       let timeItem = null;
       if (wk.durationCount > 0) {
         const avgSec = wk.totalDurationSec / wk.durationCount;
@@ -1962,13 +2181,14 @@
       } else {
         prevAvgSec = null;
       }
-      if (weightItems.length || timeItem) {
+      if (weightItems.length || repItems.length || timeItem) {
         groups.push({
           startK: wk.startK,
           start: wk.start,
           isCurrent,
           weekCount: wk.entries.length,
           weightItems,
+          repItems,
           timeItem
         });
       }
@@ -2017,6 +2237,12 @@
           <span class="imp-copy"><strong>${esc(it.name)}</strong><span>${fmtKg(it.from)} → ${fmtKg(it.to)} <em>+${fmtKgNum(it.diff)} kg</em></span></span>
         </li>`);
       });
+      (g.repItems || []).forEach(it => {
+        items.push(`<li class="imp-item">
+          <span class="imp-tag reps">Reps</span>
+          <span class="imp-copy"><strong>${esc(it.name)}</strong><span>${it.from} → ${it.to} reps <em>+${plural(it.diff, 'rep', 'reps')}</em></span></span>
+        </li>`);
+      });
       if (g.timeItem) {
         const t = g.timeItem;
         items.push(`<li class="imp-item">
@@ -2032,8 +2258,8 @@
     }).join('');
     const emptyImprove = sum.groups.length === 0
       ? `<p class="imp-empty">${ic('sparkles')} ${sum.total === 0
-          ? 'Seu resumo começa no primeiro treino. Registre a carga (kg) nos exercícios para acompanhar melhorias de peso e de tempo.'
-          : 'Ainda sem melhorias para comparar. Aumente a carga de um exercício ou termine uma semana com média de tempo menor que a anterior.'}</p>`
+          ? 'Seu resumo começa no primeiro treino. Registre carga (kg) e repetições nos exercícios para acompanhar melhorias de peso, reps e tempo.'
+          : 'Ainda sem melhorias para comparar. Aumente a carga ou as repetições de um exercício, ou termine uma semana com média de tempo menor que a anterior.'}</p>`
       : '';
     const moreNote = hiddenGroups > 0
       ? `<p class="imp-more">+ ${plural(hiddenGroups, 'semana anterior com melhorias', 'semanas anteriores com melhorias')}</p>`
@@ -2077,7 +2303,7 @@
         ${emptyImprove}
         ${moreNote}
       </div>
-      <p class="summary-note">Metas: ${WEEKLY_GOAL} treinos por semana (domingo a sábado) e ${WEEKLY_GOAL} a cada 7 dias no mês (${sum.daysInMonth} dias ≈ ${sum.monthGoal}). Faltas = treinos abaixo de ${WEEKLY_GOAL} em semanas já encerradas. Peso = carga máxima da semana acima da melhor marca anterior do exercício; tempo = média das sessões concluídas menor que a da semana anterior.</p>
+      <p class="summary-note">Metas: ${WEEKLY_GOAL} treinos por semana (domingo a sábado) e ${WEEKLY_GOAL} a cada 7 dias no mês (${sum.daysInMonth} dias ≈ ${sum.monthGoal}). Faltas = treinos abaixo de ${WEEKLY_GOAL} em semanas já encerradas. Peso e reps = melhor marca da semana acima da melhor marca anterior do exercício (maior carga em kg e maior nº de repetições numa série); tempo = média das sessões concluídas menor que a da semana anterior.</p>
     </section>`;
   }
 
@@ -2164,7 +2390,7 @@
               <span class="row-ic" aria-hidden="true">${ic('music')}</span>
               <div class="settings-row-copy">
                 <strong>Alarme no fim do descanso</strong>
-                <p>Quando os 60s acabam, um beep suave toca repetidamente e a tela pulsa até você tocar em qualquer lugar para parar. O som é mixado por cima da sua música — o app não pausa nem troca a playlist. O cronômetro continua contando se você passar do minuto.</p>
+                <p>Quando os 60s acabam, um alarme alto e repetitivo toca e a tela pulsa até você tocar em qualquer lugar para parar. O cronômetro para na meta (não conta tempo excedente). O som é mixado por cima da sua música — o app não pausa nem troca a playlist.</p>
                 <button type="button" class="inline-test-btn" data-action="test-sound" data-focus-key="test-sound">${ic('play')} Testar som</button>
               </div>
               <button type="button" class="switch ${sound ? 'on' : ''}" role="switch" aria-checked="${sound}" aria-label="Alarme sonoro no fim do descanso" data-action="toggle-sound" data-focus-key="toggle-sound"><span></span></button>
@@ -2189,10 +2415,14 @@
             <span class="settings-icon" aria-hidden="true">${ic('lock')}</span>
             <div><h2>Seus dados</h2><p>Ficam salvos só neste aparelho, no armazenamento do navegador.</p></div>
           </div>
+          <p class="fine-note">Use o backup em JSON para guardar ou levar histórico, cargas, repetições e ajustes para outro navegador/aparelho. Exporte antes de limpar os dados do navegador ou trocar de iPhone.</p>
           <div class="data-actions">
+            <button type="button" class="soft-btn" data-action="export-backup" data-focus-key="export-backup">${ic('download')} Exportar backup</button>
+            <button type="button" class="soft-btn" data-action="import-backup" data-focus-key="import-backup">${ic('upload')} Importar backup</button>
             <button type="button" class="soft-btn" data-action="open-routine" data-focus-key="open-routine">${ic('dumbbell')} Ver rotina completa</button>
             <button type="button" class="soft-btn danger" data-action="confirm-delete-all" data-focus-key="confirm-delete-all">${ic('trash')} Apagar todos os dados</button>
           </div>
+          <input type="file" accept="application/json,.json" data-backup-file hidden aria-label="Escolher arquivo de backup JSON">
         </section>
         <div class="settings-footer">
           <p class="foot-title">Lock in bitch. We're getting hot!</p>
@@ -2517,7 +2747,8 @@
       const st = s.exercises[exId];
       const set = st && st.sets[idx];
       if (!exDef || !set) return;
-      updateRestStrip(el, set.rest, exDef.restSec * 1000, timerElapsed(set.rest, now));
+      const targetMs = exDef.restSec * 1000;
+      updateRestStrip(el, set.rest, targetMs, Math.min(timerElapsed(set.rest, now), targetMs));
     });
 
     const c = s.cardio;
@@ -2576,10 +2807,16 @@
       if (!st) return;
       const targetMs = ex.restSec * 1000;
       st.sets.forEach((set, idx) => {
-        if (set.rest.running && !set.rest.alerted && timerElapsed(set.rest, now) >= targetMs) {
-          set.rest.alerted = true;
-          restJustReady = { exId: ex.id, setId: idx };
-          needsRender = true;
+        if (set.rest.running && timerElapsed(set.rest, now) >= targetMs) {
+          // Para o cronômetro exatamente na meta (sem contar tempo excedente).
+          set.rest.accumulatedMs = targetMs;
+          set.rest.running = false;
+          set.rest.startedAt = null;
+          if (!set.rest.alerted) {
+            set.rest.alerted = true;
+            restJustReady = { exId: ex.id, setId: idx };
+            needsRender = true;
+          }
         }
       });
     });
@@ -2731,6 +2968,12 @@
       case 'toggle-keepawake': toggleKeepAwake(); break;
       case 'toggle-sound': toggleSound(); break;
       case 'test-sound': testSound(); break;
+      case 'export-backup': exportBackup(); break;
+      case 'import-backup': {
+        const input = $('[data-backup-file]');
+        if (input) { input.value = ''; input.click(); }
+        break;
+      }
       case 'stop-alarm': stopAlarm(); break;
       case 'open-routine': openSheet({ type: 'routine' }); break;
       case 'confirm-delete-all':
