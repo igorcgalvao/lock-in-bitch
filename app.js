@@ -264,50 +264,119 @@
   }
 
   // -------------------------------------------------------------------------
-  // Alarme sonoro: bipe de despertador digital via Web Audio API, mixado por
-  // cima da música (nunca pausa nem troca a mídia de quem está tocando).
+  // Alarme sonoro: bipe de despertador digital via Web Audio API.
+  //
+  // No iPhone há duas causas conhecidas de bipe mudo:
+  // 1. O AudioContext fica no estado "interrupted" ao trocar de app, tocar
+  //    música fora do app, bloquear a tela ou receber uma ligação. Nesse
+  //    estado resume() precisa ser chamado (não basta checar "suspended").
+  // 2. A sessão "ambient" mistura com a música, mas é silenciada pela chave
+  //    de Silencioso do iPhone. Por isso, só enquanto o alarme toca, a sessão
+  //    vira "playback" (audível mesmo no silencioso). Ao parar, volta para
+  //    "ambient" para não continuar prendendo a sessão de áudio do aparelho.
   // -------------------------------------------------------------------------
   let audioCtx = null;
-  let audioUnlocked = false;
+  let previewActive = false;
+  let previewTimer = 0;
+  let sessionCycleTimer = 0;
+  let sessionFallbackTimer = 0;
+  let sessionRestoreTimer = 0;
+  let activeBurst = null;
+  let lastBurstAt = 0;
+  let beepAttempt = 0;
 
-  function ensureAudioSession() {
+  function getAudioSession() {
+    try { return navigator.audioSession || null; } catch (err) { return null; }
+  }
+  function setAudioSessionType(type) {
     try {
-      if (navigator.audioSession && navigator.audioSession.type !== 'ambient') {
-        // "ambient" mixa com a música e respeita o modo silencioso do iPhone.
-        navigator.audioSession.type = 'ambient';
-      }
+      const s = getAudioSession();
+      if (s && s.type !== type) s.type = type;
     } catch (err) { /* API opcional */ }
+  }
+  function ensureAudioSession() {
+    if (!alarm && !previewActive) setAudioSessionType('ambient');
+  }
+  // Prepara a sessão para o alarme: cycling ambient -> playback força o
+  // WebKit a reaplicar a categoria mesmo se ela ficou obsoleta após uma
+  // interrupção/relançamento do processo de áudio (bug conhecido do iOS).
+  function primeAlarmSession() {
+    clearTimeout(sessionRestoreTimer);
+    clearTimeout(sessionCycleTimer);
+    clearTimeout(sessionFallbackTimer);
+    if (!getAudioSession()) return;
+    setAudioSessionType('ambient');
+    setAudioSessionType('playback');
+    sessionCycleTimer = window.setTimeout(() => setAudioSessionType('playback'), 0);
+    sessionFallbackTimer = window.setTimeout(() => setAudioSessionType('playback'), 30);
+  }
+  function restoreAmbientSoon(delay = 0) {
+    clearTimeout(sessionCycleTimer);
+    clearTimeout(sessionFallbackTimer);
+    clearTimeout(sessionRestoreTimer);
+    sessionRestoreTimer = window.setTimeout(() => {
+      if (alarm || previewActive) return;
+      setAudioSessionType('ambient');
+    }, Math.max(0, delay));
   }
   function getAudioContext() {
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return null;
-      try { audioCtx = new Ctx(); } catch (err) { audioCtx = null; return null; }
+      try {
+        audioCtx = new Ctx();
+        // Se o iOS retomar o contexto sozinho (ex.: fim de uma interrupção)
+        // com o alarme ativo, garante que o bipe toque.
+        audioCtx.addEventListener('statechange', () => {
+          const ctx = audioCtx;
+          if (!ctx || ctx.state !== 'running' || !alarm || previewActive) return;
+          const now = Date.now();
+          if (now - lastBurstAt > 300) playBurstNow(ctx);
+        });
+      } catch (err) { audioCtx = null; return null; }
     }
     return audioCtx;
+  }
+  function primeAudio(ctx) {
+    // Buffer silencioso minúsculo dentro do gesto: destrava/reaquece o
+    // AudioContext do iOS mesmo depois de uma interrupção.
+    try {
+      const buf = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch (err) { /* ignora */ }
   }
   function unlockAudio() {
     ensureAudioSession();
     const ctx = getAudioContext();
     if (!ctx) return;
-    if (ctx.state === 'suspended') {
-      try { ctx.resume().catch(() => {}); } catch (err) { /* ignora */ }
+    const kick = () => {
+      if (!ctx || ctx.state !== 'running') return;
+      primeAudio(ctx);
+      if (alarm) {
+        // Se o alarme estava mudo à espera de um gesto, toca já.
+        beepAttempt++;
+        primeAlarmSession();
+        playBurstNow(ctx);
+      }
+    };
+    if (ctx.state === 'running') {
+      kick();
+      return;
     }
-    if (!audioUnlocked) {
-      audioUnlocked = true;
-      try {
-        const buf = ctx.createBuffer(1, 1, 22050);
-        const src = ctx.createBufferSource();
-        src.buffer = buf;
-        src.connect(ctx.destination);
-        src.start(0);
-      } catch (err) { /* ignora */ }
-    }
+    // Trata suspended, interrupted e qualquer estado não-running do iOS.
+    if (ctx.state === 'closed') { audioCtx = null; return; }
+    try {
+      const p = ctx.resume();
+      if (p && typeof p.then === 'function') p.then(kick).catch(() => {});
+    } catch (err) { /* ignora */ }
   }
   // Despertador digital: 2048 Hz (frequência de cristal de relógio) com
   // harmônicos em 4096/6144 Hz, timbre "bip" de relógio de mesa. A proporção
   // dos harmônicos foi medida de uma gravação de despertador digital: o 2º e o
-  // 3º harmônicos dominam (os más audíveis) e o fundamental fica bem baixo.
+  // 3º harmônicos dominam (os mais audíveis) e o fundamental fica bem baixo.
   const ALARM_F0 = 2048;
   const ALARM_PARTS = [
     [1, 0.133],
@@ -322,11 +391,26 @@
   const ALARM_BEEP_GAP = 0.125; // 4 bips por segundo, como o despertador
   const ALARM_BEEPS = 4;
 
-  function alarmBurst(ctx, out, startAt) {
+  function stopActiveBurst() {
+    const b = activeBurst;
+    if (!b) return;
+    activeBurst = null;
+    clearTimeout(b.cleanupTimer);
+    b.oscs.forEach(osc => { try { osc.stop(); } catch (err) { /* já parado */ } });
+    try { b.bank.gain.cancelScheduledValues(0); b.bank.gain.value = 0; } catch (err) { /* ignora */ }
+    b.nodes.forEach(node => { try { node.disconnect(); } catch (err) { /* ignora */ } });
+  }
+  function startBurst(ctx, startAt) {
+    stopActiveBurst();
+    const out = ctx.createGain();
+    out.gain.value = 1;
+    out.connect(ctx.destination);
     const bank = ctx.createGain();
     bank.gain.value = 0;
     bank.connect(out);
-    const oscs = ALARM_PARTS.map(([mult, rel], idx) => {
+    const oscs = [];
+    const nodes = [out, bank];
+    ALARM_PARTS.forEach(([mult, rel]) => {
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
       osc.type = 'sine';
@@ -336,13 +420,8 @@
       g.connect(bank);
       osc.start(startAt);
       osc.stop(startAt + ALARM_BEEP_GAP * ALARM_BEEPS + 0.14);
-      osc.onended = () => {
-        try { g.disconnect(); osc.disconnect(); } catch (err) { /* ignora */ }
-        if (idx === ALARM_PARTS.length - 1) {
-          try { bank.disconnect(); out.disconnect(); } catch (err) { /* ignora */ }
-        }
-      };
-      return osc;
+      oscs.push(osc);
+      nodes.push(g, osc);
     });
     // Envelope de cada bip: ataque rápido, plateau curto (~58 ms) e queda
     // abrupta com cauda curta, igual ao "bip" seco do despertador.
@@ -356,34 +435,63 @@
       bank.gain.exponentialRampToValueAtTime(0.035, p + 0.118);
       bank.gain.setValueAtTime(0, p + 0.12);
     }
-    // Garante a desconexão do banco mesmo se o último onended não disparar.
-    window.setTimeout(() => { try { bank.disconnect(); } catch (err) { /* ignora */ } }, (ALARM_BEEP_GAP * ALARM_BEEPS + 0.25) * 1000);
-    return oscs;
+    const burst = { bank, oscs, nodes, cleanupTimer: 0 };
+    burst.cleanupTimer = window.setTimeout(() => {
+      if (activeBurst === burst) activeBurst = null;
+      burst.nodes.forEach(node => { try { node.disconnect(); } catch (err) { /* ignora */ } });
+    }, (ALARM_BEEP_GAP * ALARM_BEEPS + 0.3) * 1000);
+    activeBurst = burst;
+    lastBurstAt = Date.now();
   }
-  function playBeep(force = false) {
-    if (!force && state.settings.sound === false) return;
-    ensureAudioSession();
+  function playBurstNow(ctx) {
+    if (!ctx || ctx.state !== 'running') return false;
+    if (Date.now() - lastBurstAt < 450) return false;
+    startBurst(ctx, ctx.currentTime + 0.03);
+    return true;
+  }
+  function playBeep(force = false, forAlarm = false) {
+    if (!force && state.settings.sound === false) return false;
+    if (forAlarm && !alarm) return false;
     const ctx = getAudioContext();
-    if (!ctx) return;
-    const play = () => {
-      try {
-        const t = ctx.currentTime + 0.03;
-        const out = ctx.createGain();
-        out.gain.value = 1;
-        out.connect(ctx.destination);
-        alarmBurst(ctx, out, t);
-      } catch (err) { /* áudio indisponível */ }
-    };
-    if (ctx.state === 'suspended') {
-      try { ctx.resume().then(play).catch(() => {}); } catch (err) { /* ignora */ }
-    } else {
-      play();
-    }
+    if (!ctx) return false;
+    if (ctx.state === 'running') return playBurstNow(ctx);
+    if (ctx.state === 'closed') { audioCtx = null; return false; }
+    // Tenta retomar agora. Se o iOS exigir um gesto, o promise fica pendente
+    // ou resolve depois; só toca se esta ainda for a tentativa mais recente.
+    const attempt = ++beepAttempt;
+    try {
+      const p = ctx.resume();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (attempt !== beepAttempt) return;
+          if (forAlarm && !alarm) return;
+          playBurstNow(ctx);
+        }).catch(() => {});
+      }
+    } catch (err) { /* ignora */ }
+    return false;
+  }
+  function previewAlarmSound() {
+    clearTimeout(previewTimer);
+    previewActive = true;
+    primeAlarmSession();
+    playBeep(true);
+    previewTimer = window.setTimeout(() => {
+      previewActive = false;
+      if (!alarm) restoreAmbientSoon(0);
+    }, 900);
+  }
+  function stopPreviewSound() {
+    clearTimeout(previewTimer);
+    previewActive = false;
+    beepAttempt++;
+    if (!alarm) stopActiveBurst();
+    restoreAmbientSoon(0);
   }
 
   // -------------------------------------------------------------------------
   // Alarme do descanso/cardio: repete o beep e pulsa a tela até o usuário
-  // tocar em qualquer lugar. Não pausa nem interfere na música.
+  // tocar em qualquer lugar. Não controla pausa/play da mídia do aparelho.
   // -------------------------------------------------------------------------
   const ALARM_REPEAT_MS = 1000;
   let alarm = null;
@@ -428,10 +536,10 @@
       setId: Number.isFinite(info.setId) ? info.setId : null,
       startedAt: Date.now()
     };
-    ensureAudioSession();
+    primeAlarmSession();
     const ring = () => {
       if (!alarm) return;
-      playBeep(true);
+      playBeep(true, true);
       alarmTimeout = setTimeout(ring, ALARM_REPEAT_MS);
     };
     ring();
@@ -440,9 +548,12 @@
 
   function stopAlarm() {
     if (!alarm) return false;
+    beepAttempt++;
     if (alarmTimeout) { clearTimeout(alarmTimeout); alarmTimeout = null; }
+    stopActiveBurst();
     alarm = null;
     paintAlarmUI();
+    restoreAmbientSoon(60);
     return true;
   }
 
@@ -1197,11 +1308,11 @@
   function toggleSound() {
     const on = state.settings.sound === false;
     state.settings.sound = on;
-    if (!on) stopAlarm();
+    if (!on) { stopAlarm(); stopPreviewSound(); }
     saveState();
     if (on) {
       unlockAudio();
-      playBeep();
+      previewAlarmSound();
     }
     render();
     showToast(on ? 'Alarme sonoro ligado.' : 'Alarme sonoro desligado.', on ? 'music' : 'xmark');
@@ -1209,8 +1320,8 @@
 
   function testSound() {
     unlockAudio();
-    playBeep(true);
-    showToast('Alarme de teste: bipe de despertador, alto e mixado por cima da música.', 'music');
+    previewAlarmSound();
+    showToast('Alarme de teste: bipe de despertador, audível mesmo no modo silencioso do iPhone.', 'music');
   }
 
   // -------------------------------------------------------------------------
@@ -2413,21 +2524,21 @@
         <section class="card settings-card">
           <div class="settings-head">
             <span class="settings-icon" aria-hidden="true">${ic('sparkles')}</span>
-            <div><h2>Feito para não atrapalhar</h2><p>Sua música e seus cronômetros no mesmo ritmo.</p></div>
+            <div><h2>Feito para não atrapalhar</h2><p>Seu treino e sua música no mesmo ritmo.</p></div>
           </div>
           <div class="settings-rows">
             <div class="settings-row" data-sound-row>
               <span class="row-ic" aria-hidden="true">${ic('music')}</span>
               <div class="settings-row-copy">
                 <strong>Alarme no fim do descanso</strong>
-                <p>Quando os 60s acabam, um alarme alto e repetitivo toca e a tela pulsa até você tocar em qualquer lugar para parar. O cronômetro para na meta (não conta tempo excedente). O som é mixado por cima da sua música — o app não pausa nem troca a playlist.</p>
+                <p>Quando os 60s acabam, um alarme alto e repetitivo toca e a tela pulsa até você tocar em qualquer lugar para parar. O cronômetro para na meta (não conta tempo excedente). O alarme é sintetizado no próprio app e é audível mesmo com o iPhone no silencioso.</p>
                 <button type="button" class="inline-test-btn" data-action="test-sound" data-focus-key="test-sound">${ic('play')} Testar som</button>
               </div>
               <button type="button" class="switch ${sound ? 'on' : ''}" role="switch" aria-checked="${sound}" aria-label="Alarme sonoro no fim do descanso" data-action="toggle-sound" data-focus-key="toggle-sound"><span></span></button>
             </div>
             <div class="settings-row">
               <span class="row-ic" aria-hidden="true">${ic('music')}</span>
-              <div class="settings-row-copy"><strong>Sua música não para</strong><p>O app nunca chama pausa na sua mídia: o alarme é gerado no próprio navegador e se mistura à playlist que estiver tocando. No iPhone, ele respeita o modo silencioso.</p></div>
+              <div class="settings-row-copy"><strong>Audível no modo silencioso</strong><p>No iPhone, só enquanto o alarme toca o app usa o modo de reprodução — por isso o bipe sai mesmo com a chave Silencioso ligada. O app não pausa sua música, mas o iOS pode pausá-la ou abaixá-la durante o alarme; ao parar, o modo de mistura é restaurado.</p></div>
             </div>
             <div class="settings-row">
               <span class="row-ic" aria-hidden="true">${ic('moon')}</span>
@@ -2635,7 +2746,7 @@
         <p>${ic('check')} 5 treinos full body, com 29 exercícios na rotina e variação de supino</p>
         <p>${ic('check')} Tempo total da sessão, stopwatch de descanso em cada série e cardio de 15, 20, 30 ou 40 min</p>
         <p>${ic('check')} Repetições de 3 a 12 por série, carga em kg por exercício, resumo semanal e treinos retroativos no calendário</p>
-        <p>${ic('check')} Alarme sonoro e visual no fim do descanso, por cima da sua música: toque na tela para parar</p>
+        <p>${ic('check')} Alarme sonoro e visual no fim do descanso, audível mesmo no silencioso do iPhone: toque na tela para parar</p>
       </div>
       <div class="about-install">
         <strong>${ic('share')} Colocar na Tela de Início</strong>
@@ -3094,8 +3205,9 @@
     document.addEventListener('keydown', handleKeydown);
     document.addEventListener('input', handleInput);
     document.addEventListener('change', handleChange);
-    // O iOS só libera áudio depois de um gesto: destrava o contexto no primeiro toque/tecla.
-    ['pointerdown', 'touchstart', 'keydown'].forEach(evt => {
+    // O iOS só libera áudio depois de um gesto: destrava/retoma o contexto em
+    // qualquer toque, tecla ou clique (inclusive após interrupção).
+    ['pointerdown', 'touchstart', 'touchend', 'click', 'keydown'].forEach(evt => {
       document.addEventListener(evt, unlockAudio, { capture: true, passive: true });
     });
     // O alarme do descanso/cardio só para quando o usuário toca na tela (ou tecla algo).
@@ -3114,11 +3226,13 @@
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         if (state.session) syncHistory();
+        unlockAudio();
         tick();
         updateWakeLock();
       }
     });
     window.addEventListener('focus', () => {
+      unlockAudio();
       tick();
       updateWakeLock();
     });
